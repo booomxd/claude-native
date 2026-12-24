@@ -229,7 +229,9 @@ mod tests {
                 source: egui::MouseWheelSource::Unknown,
             });
         }
-        let output = ctx.run_ui(input, |ui| app.draw(ui));
+        let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+        // Nothing is painted here, and egui panics in debug builds if textures are dropped unused.
+        output.textures_delta.clear();
         let texts = output.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
             _ => None,
