@@ -115,7 +115,7 @@ impl Chat {
 
     /// Share of the context window used, from 0 to 1, once known.
     pub fn context(&self) -> Option<f64> {
-        (self.context_size > 0).then(|| self.context_used as f64 / self.context_size as f64)
+        (self.context_size > 0).then_some(self.context_used as f64 / self.context_size as f64)
     }
 
     pub fn mode(&self) -> &str {
