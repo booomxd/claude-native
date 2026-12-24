@@ -91,6 +91,10 @@ pub struct Chat {
     /// Set once the first turn starts, so the conversation can be resumed.
     pub session: Option<String>,
     pub model: String,
+    /// The permission mode the CLI last confirmed. Empty means "default".
+    mode: String,
+    /// Commands and agents that keep running after the turn that started them.
+    pub background: usize,
     pub limits: Limits,
     context_used: u64,
     context_size: u64,
@@ -99,8 +103,8 @@ pub struct Chat {
 }
 
 impl Chat {
-    pub fn user(&mut self, text: &str) {
-        self.push(Item::User(text.to_owned()));
+    pub fn user(&mut self, text: &str, images: usize) {
+        self.push(Item::User(with_images(text, images)));
         self.busy = Some(Instant::now());
     }
 
@@ -114,8 +118,17 @@ impl Chat {
         (self.context_size > 0).then(|| self.context_used as f64 / self.context_size as f64)
     }
 
+    pub fn mode(&self) -> &str {
+        if self.mode.is_empty() {
+            "default"
+        } else {
+            &self.mode
+        }
+    }
+
     pub fn stopped(&mut self, reason: &str) {
         self.busy = None;
+        self.background = 0;
         self.pending.clear();
         self.push(Item::Stopped(reason.trim().to_owned()));
     }
@@ -150,9 +163,34 @@ impl Chat {
             "control_cancel_request" => self.pending.retain(|p| m["request_id"] != p.id.as_str()),
             // Subagent traffic carries a parent id; only the main conversation is shown.
             _ if !m["parent_tool_use_id"].is_null() => {}
-            "system" if m["subtype"] == "init" => {
-                self.model = string(&m["model"]);
-                self.session = m["session_id"].as_str().map(str::to_owned);
+            "control_response" => {
+                let response = &m["response"];
+                if response["subtype"] == "error" {
+                    self.push(Item::Note(string(&response["error"])));
+                }
+                // The answers to changing the mode and the model.
+                if let Some(mode) = response["response"]["mode"].as_str() {
+                    self.mode = mode.to_owned();
+                }
+                if let Some(model) = response["response"]["model"].as_str() {
+                    self.model = model.to_owned();
+                }
+            }
+            "system" => {
+                if let Some(mode) = m["permissionMode"].as_str() {
+                    self.mode = mode.to_owned();
+                }
+                if let Some(tasks) = m["tasks"].as_array()
+                    && m["subtype"] == "background_tasks_changed"
+                {
+                    self.background = tasks.len();
+                }
+                if m["subtype"] == "init" {
+                    self.model = string(&m["model"]);
+                    self.session = m["session_id"].as_str().map(str::to_owned);
+                    // A finished background task starts a turn without a message from the user.
+                    self.busy.get_or_insert_with(Instant::now);
+                }
             }
             "stream_event" => {
                 if let Some(text) = m["event"]["delta"]["text"].as_str() {
@@ -166,21 +204,7 @@ impl Chat {
                 }
             }
             "assistant" => self.assistant(m),
-            "user" => {
-                for block in blocks(m) {
-                    let id = block["tool_use_id"].as_str();
-                    let tool = self.items.iter_mut().rev().find_map(|item| match item {
-                        Item::Tool(t) if id == Some(&t.id) => Some(t),
-                        _ => None,
-                    });
-                    if let Some(tool) = tool {
-                        tool.output = Some(Output {
-                            text: output_text(&block["content"]),
-                            failed: block["is_error"] == true,
-                        });
-                    }
-                }
-            }
+            "user" => self.outputs(m),
             "rate_limit_event" => {
                 let used =
                     |w: &str| m["rate_limit_info"]["unifiedWindows"][w]["utilization"].as_f64();
@@ -212,6 +236,49 @@ impl Chat {
             _ => {}
         }
         None
+    }
+
+    /// Takes in one line of a saved conversation.
+    pub fn replay(&mut self, m: &Value) {
+        let hidden = ["isSidechain", "isMeta", "isCompactSummary"];
+        if hidden.iter().any(|key| m[key] == true) || !m["error"].is_null() {
+            return;
+        }
+        match m["type"].as_str() {
+            Some("assistant") => self.assistant(m),
+            Some("user") => {
+                let content = &m["message"]["content"];
+                let texts = blocks(m).filter_map(|b| b["text"].as_str());
+                let texts: Vec<_> = content.as_str().into_iter().chain(texts).collect();
+                let images = blocks(m).filter(|b| b["type"] == "image").count();
+                let typed: Vec<_> = texts.into_iter().filter_map(typed).collect();
+                let typed = with_images(&typed.join("\n"), images);
+                if typed.starts_with("[Request interrupted by user") {
+                    self.push(Item::Note("Stopped".to_owned()));
+                } else if !typed.is_empty() {
+                    self.push(Item::User(typed));
+                }
+                self.outputs(m);
+            }
+            _ => {}
+        }
+    }
+
+    /// Joins tool results to their calls.
+    fn outputs(&mut self, m: &Value) {
+        for block in blocks(m) {
+            let id = block["tool_use_id"].as_str();
+            let tool = self.items.iter_mut().rev().find_map(|item| match item {
+                Item::Tool(t) if id == Some(&t.id) => Some(t),
+                _ => None,
+            });
+            if let Some(tool) = tool {
+                tool.output = Some(Output {
+                    text: output_text(&block["content"]),
+                    failed: block["is_error"] == true,
+                });
+            }
+        }
     }
 
     fn assistant(&mut self, m: &Value) {
@@ -273,6 +340,28 @@ impl Chat {
         self.live = false;
         self.items.push(item);
     }
+}
+
+fn with_images(text: &str, images: usize) -> String {
+    let images = std::iter::repeat_n("[Image]", images);
+    let lines = Some(text).filter(|t| !t.trim().is_empty()).into_iter();
+    lines.chain(images).collect::<Vec<_>>().join("\n")
+}
+
+/// What the user typed, without what Claude Code adds around it. `None` if none of it was typed.
+fn typed(text: &str) -> Option<String> {
+    let inside = |tag: &str| {
+        let rest = text.split_once(&format!("<{tag}>"))?.1;
+        Some(rest.split_once(&format!("</{tag}>"))?.0.trim().to_owned())
+    };
+    let start = text.trim_start();
+    if start.starts_with("<command-") {
+        let name = inside("command-name")?;
+        let args = inside("command-args").unwrap_or_default();
+        return Some(format!("{name} {args}").trim_end().to_owned());
+    }
+    let added = ["<system-reminder>", "<local-command", "<task-notification>"];
+    (!added.iter().any(|tag| start.starts_with(tag))).then(|| text.to_owned())
 }
 
 fn respond(id: &str, response: Value) -> Value {
@@ -408,5 +497,60 @@ mod tests {
             [{"type": "text", "text": "Failed to authenticate"}]}}),
         );
         assert_eq!(c.items, [Item::Login]);
+    }
+
+    #[test]
+    fn saved_lines_become_the_same_conversation() {
+        let mut c = Chat::default();
+        for m in [
+            json!({"type": "user", "message": {"content": "hello"}}),
+            json!({"type": "user", "isMeta": true, "message": {"content": "hidden"}}),
+            json!({"type": "user", "message": {"content": "<command-name>/review</command-name>\n<command-args>2</command-args>"}}),
+            json!({"type": "user", "message": {"content": [
+                {"type": "image", "source": {}}, {"type": "text", "text": "look"},
+                {"type": "text", "text": "<system-reminder>no</system-reminder>"}]}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a", "name": "Read", "input": {}}]}}),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a", "content": "ok"}]}}),
+            json!({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}}),
+            json!({"type": "attachment", "message": {"content": "no"}}),
+        ] {
+            c.replay(&m);
+        }
+        let users: Vec<_> = c
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::User(t) => Some(&**t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["hello", "/review 2", "look\n[Image]"]);
+        assert!(matches!(&c.items[3], Item::Tool(t) if t.output.as_ref().unwrap().text == "ok"));
+        assert_eq!(c.items[4], Item::Note("Stopped".into()));
+        assert!(c.busy.is_none());
+    }
+
+    #[test]
+    fn modes_and_background_work_follow_the_cli() {
+        let mut c = Chat::default();
+        assert_eq!(c.mode(), "default");
+        c.apply(&json!({"type": "control_response", "response": {"subtype": "success", "response": {"mode": "plan"}}}));
+        assert_eq!(c.mode(), "plan");
+        // Approving a plan changes the mode from the CLI's side.
+        c.apply(&json!({"type": "system", "subtype": "status", "permissionMode": "acceptEdits"}));
+        assert_eq!(c.mode(), "acceptEdits");
+        c.apply(
+            &json!({"type": "control_response", "response": {"subtype": "error", "error": "No"}}),
+        );
+        assert_eq!(
+            (c.mode(), c.items.last()),
+            ("acceptEdits", Some(&Item::Note("No".into())))
+        );
+        c.apply(
+            &json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [{}, {}]}),
+        );
+        assert_eq!(c.background, 2);
+        c.apply(&json!({"type": "system", "subtype": "init", "model": "m", "session_id": "s"}));
+        assert!(c.busy.is_some(), "a turn can start on its own");
     }
 }

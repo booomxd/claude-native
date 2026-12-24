@@ -7,6 +7,8 @@ pub enum Mark {
     Plain,
     Added,
     Removed,
+    /// About the lines, not one of them.
+    Note,
 }
 
 pub type Line = (Mark, String);

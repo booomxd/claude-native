@@ -1,5 +1,6 @@
 //! Runs one `claude` process and exchanges newline-delimited JSON with it.
 
+use crate::image::Picture;
 use serde_json::{Value, json};
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -9,9 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::{io, mem, ptr, thread};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
 use windows_sys::Win32::System::JobObjects::*;
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{
+    CREATE_NO_WINDOW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 
 pub enum Event {
     Message(Value),
@@ -29,18 +32,21 @@ pub struct Cli {
 
 impl Cli {
     /// `wake` runs on the reader thread after each event, so the UI can sleep while idle.
+    /// `mode` is required because the user's own default may be to skip permission prompts.
     pub fn spawn(
         exe: &Path,
         cwd: &Path,
+        mode: &str,
         extra_args: &[&str],
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
-        Self::spawn_with(exe, cwd, extra_args, wake, |_| {})
+        Self::spawn_with(exe, cwd, mode, extra_args, wake, |_| {})
     }
 
     fn spawn_with(
         exe: &Path,
         cwd: &Path,
+        mode: &str,
         extra_args: &[&str],
         wake: impl Fn() + Send + 'static,
         configure: impl FnOnce(&mut Command),
@@ -55,12 +61,8 @@ impl Cli {
                 "--output-format",
                 "stream-json",
             ])
-            .args([
-                "--permission-prompt-tool",
-                "stdio",
-                "--permission-mode",
-                "default",
-            ])
+            .args(["--permission-prompt-tool", "stdio"])
+            .args(["--permission-mode", mode])
             .args(extra_args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -117,8 +119,30 @@ impl Cli {
         self.stdin.flush()
     }
 
-    pub fn prompt(&mut self, text: &str) -> io::Result<()> {
-        self.send(&json!({"type": "user", "message": {"role": "user", "content": text}}))
+    pub fn prompt(&mut self, text: &str, images: &[Picture]) -> io::Result<()> {
+        let image = |p: &Picture| {
+            let source = json!({"type": "base64", "media_type": "image/png", "data": p.png});
+            json!({"type": "image", "source": source})
+        };
+        let mut content: Vec<_> = images.iter().map(image).collect();
+        if !text.trim().is_empty() {
+            content.push(json!({"type": "text", "text": text}));
+        }
+        // Slash commands are only recognised in plain text.
+        let content = if images.is_empty() {
+            json!(text)
+        } else {
+            json!(content)
+        };
+        self.send(&json!({"type": "user", "message": {"role": "user", "content": content}}))
+    }
+
+    pub fn set_mode(&mut self, mode: &str) -> io::Result<()> {
+        self.control(json!({"subtype": "set_permission_mode", "mode": mode}))
+    }
+
+    pub fn set_model(&mut self, model: &str) -> io::Result<()> {
+        self.control(json!({"subtype": "set_model", "model": model}))
     }
 
     pub fn interrupt(&mut self) -> io::Result<()> {
@@ -151,6 +175,19 @@ pub fn find_claude() -> Option<PathBuf> {
             ]
         })
         .find(|exe| exe.is_file())
+}
+
+pub fn is_running(pid: u32) -> bool {
+    // SAFETY: the handle is checked before use and closed once.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        running
+    }
 }
 
 /// A Windows job object. Windows kills its processes when the handle closes, even if this app crashes.
@@ -265,11 +302,12 @@ mod live {
 
     fn write_request(name: &str) -> (Cli, Chat, PathBuf) {
         let dir = folder(name);
-        let mut cli = Cli::spawn(&find_claude().unwrap(), &dir, ISOLATED, || {}).unwrap();
+        let mut cli =
+            Cli::spawn(&find_claude().unwrap(), &dir, "default", ISOLATED, || {}).unwrap();
         let mut chat = Chat::default();
         let text = "Use the Write tool once to create probe.txt here containing exactly: ok. If refused, do not retry.";
-        chat.user(text);
-        cli.prompt(text).unwrap();
+        chat.user(text, 0);
+        cli.prompt(text, &[]).unwrap();
         pump(&mut cli, &mut chat, "a permission request", |c| {
             !c.pending.is_empty() || c.busy.is_none()
         });
@@ -309,12 +347,18 @@ mod live {
     #[test]
     #[ignore]
     fn stop_ends_the_turn_and_the_session_survives() {
-        let mut cli =
-            Cli::spawn(&find_claude().unwrap(), &folder("stop"), ISOLATED, || {}).unwrap();
+        let mut cli = Cli::spawn(
+            &find_claude().unwrap(),
+            &folder("stop"),
+            "default",
+            ISOLATED,
+            || {},
+        )
+        .unwrap();
         let mut chat = Chat::default();
         let text = "Count from 1 to 2000 in words, one per line. Do not use tools.";
-        chat.user(text);
-        cli.prompt(text).unwrap();
+        chat.user(text, 0);
+        cli.prompt(text, &[]).unwrap();
         pump(&mut cli, &mut chat, "streamed text", |c| {
             c.streaming() || c.busy.is_none()
         });
@@ -331,8 +375,9 @@ mod live {
         );
 
         let before = chat.items.len();
-        chat.user("Reply with the single word: ready");
-        cli.prompt("Reply with the single word: ready").unwrap();
+        chat.user("Reply with the single word: ready", 0);
+        cli.prompt("Reply with the single word: ready", &[])
+            .unwrap();
         pump(&mut cli, &mut chat, "a second reply", |c| c.busy.is_none());
         let reply = format!("{:?}", &chat.items[before + 1..]).to_lowercase();
         assert!(reply.contains("ready"), "{reply}");
@@ -344,14 +389,15 @@ mod live {
         let mut cli = Cli::spawn(
             &find_claude().unwrap(),
             &folder("question"),
+            "default",
             ISOLATED,
             || {},
         )
         .unwrap();
         let mut chat = Chat::default();
         let text = "Use the AskUserQuestion tool to ask my favourite colour (Red or Blue). Then reply with only my answer.";
-        chat.user(text);
-        cli.prompt(text).unwrap();
+        chat.user(text, 0);
+        cli.prompt(text, &[]).unwrap();
         pump(&mut cli, &mut chat, "a question", |c| {
             !c.pending.is_empty() || c.busy.is_none()
         });
@@ -373,6 +419,7 @@ mod live {
         let mut cli = Cli::spawn_with(
             &find_claude().unwrap(),
             &dir,
+            "default",
             ISOLATED,
             || {},
             |c| {
@@ -381,8 +428,8 @@ mod live {
         )
         .unwrap();
         let mut chat = Chat::default();
-        chat.user("hi");
-        cli.prompt("hi").unwrap();
+        chat.user("hi", 0);
+        cli.prompt("hi", &[]).unwrap();
         pump(&mut cli, &mut chat, "the failure", |c| c.busy.is_none());
         assert!(
             chat.items.contains(&crate::chat::Item::Login),
@@ -396,23 +443,25 @@ mod live {
     fn a_conversation_survives_a_restart() {
         let dir = folder("resume");
         let args = &ISOLATED[..ISOLATED.len() - 1]; // This one has to be saved.
-        let mut cli = Cli::spawn(&find_claude().unwrap(), &dir, args, || {}).unwrap();
+        let mut cli = Cli::spawn(&find_claude().unwrap(), &dir, "default", args, || {}).unwrap();
         let mut chat = Chat::default();
-        chat.user("Remember the word pineapple. Reply ok.");
-        cli.prompt("Remember the word pineapple. Reply ok.")
+        chat.user("Remember the word pineapple. Reply ok.", 0);
+        cli.prompt("Remember the word pineapple. Reply ok.", &[])
             .unwrap();
         pump(&mut cli, &mut chat, "the first reply", |c| c.busy.is_none());
         drop(cli);
 
         let id = chat.session.clone().expect("a session id");
         let args = [args, &["--resume", &id]].concat();
-        let mut cli = Cli::spawn(&find_claude().unwrap(), &dir, &args, || {}).unwrap();
-        chat.user("Which word? Reply with only it.");
-        cli.prompt("Which word? Reply with only it.").unwrap();
+        let mut cli = Cli::spawn(&find_claude().unwrap(), &dir, "default", &args, || {}).unwrap();
+        chat.user("Which word? Reply with only it.", 0);
+        cli.prompt("Which word? Reply with only it.", &[]).unwrap();
         pump(&mut cli, &mut chat, "the second reply", |c| {
             c.busy.is_none()
         });
         let last = format!("{:?}", chat.items.last()).to_lowercase();
+        drop(cli);
+        crate::history::forget(&dir);
         assert!(last.contains("pineapple"), "{last}");
     }
 
@@ -420,7 +469,14 @@ mod live {
     #[ignore]
     fn cleanup_ends_mcp_servers_too() {
         // Uses the real user configuration, so its MCP servers start.
-        let cli = Cli::spawn(&find_claude().unwrap(), &folder("cleanup"), &[], || {}).unwrap();
+        let cli = Cli::spawn(
+            &find_claude().unwrap(),
+            &folder("cleanup"),
+            "default",
+            &[],
+            || {},
+        )
+        .unwrap();
         let end = Instant::now() + Duration::from_secs(40);
         // The CLI and one MCP server, each with its console host.
         while cli.job.active_processes() < 4 {
@@ -433,5 +489,29 @@ mod live {
             assert!(Instant::now() < end, "{} left", cli.job.active_processes());
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn pictures_modes_and_models_are_understood() {
+        let dir = folder("picture");
+        let mut cli =
+            Cli::spawn(&find_claude().unwrap(), &dir, "default", ISOLATED, || {}).unwrap();
+        let mut chat = Chat::default();
+        cli.set_mode("plan").unwrap();
+        cli.set_model("sonnet").unwrap();
+        pump(&mut cli, &mut chat, "the new mode and model", |c| {
+            c.mode() == "plan" && c.model.contains("sonnet")
+        });
+        cli.set_model("haiku").unwrap();
+        cli.set_mode("default").unwrap();
+        let red = eframe::egui::ColorImage::filled([64, 64], eframe::egui::Color32::RED);
+        let text = "What colour is this picture? One word.";
+        chat.user(text, 1);
+        cli.prompt(text, &[Picture::new(&red).unwrap()]).unwrap();
+        pump(&mut cli, &mut chat, "the colour", |c| c.busy.is_none());
+        let last = format!("{:?}", chat.items.last()).to_lowercase();
+        assert!(last.contains("red"), "{last}");
+        assert!(chat.model.contains("haiku") && chat.mode() == "default");
     }
 }

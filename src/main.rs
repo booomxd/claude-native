@@ -1,149 +1,230 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod changes;
 mod chat;
 mod cli;
+mod history;
+mod image;
 mod recent;
+mod session;
 mod style;
 mod tool;
 mod view;
 
-use chat::{Chat, Item};
-use cli::{Cli, Event};
+use changes::Changed;
 use eframe::egui;
-use fastframe_ui::QuestionnaireState;
-use std::path::PathBuf;
+use history::Past;
+use session::{Command, Model, Session};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
+use std::thread;
 
 struct App {
+    shared: Shared,
+    /// Never empty.
+    sessions: Vec<Session>,
+    current: usize,
+    next_id: u64,
+    past: Vec<Past>,
+    listing: Option<Receiver<Vec<Past>>>,
+    /// Whether the user wants the list of conversations. Until they say, it depends on the width.
+    sidebar: Option<bool>,
+    /// Set while the changes are on screen instead of the conversation.
+    changes: Option<Changes>,
+}
+
+/// What every conversation needs.
+struct Shared {
     ctx: egui::Context,
-    chat: Chat,
-    cli: Option<Cli>,
-    folder: Option<PathBuf>,
     recent: Vec<PathBuf>,
     /// Set while the folder dialog is open.
     picking: Option<Receiver<Option<PathBuf>>>,
-    draft: String,
-    /// Put the cursor in the message box on the next frame.
-    focus: bool,
-    /// The form for the question being asked, with its request id.
-    form: Option<(String, QuestionnaireState)>,
-    /// Row heights at `rows_width`: measured once shown, estimated before that.
-    rows: Vec<f32>,
-    rows_width: f32,
+    models: Vec<Model>,
+    commands: Vec<Command>,
+}
+
+struct Changes {
+    folder: PathBuf,
+    loading: Option<Receiver<Result<Vec<Changed>, String>>>,
+    /// Something changed while the last look was still going on.
+    stale: bool,
+    files: Result<Vec<Changed>, String>,
+}
+
+impl Changes {
+    fn look(folder: &Path, ctx: &egui::Context) -> Self {
+        let mut changes = Self {
+            folder: folder.to_owned(),
+            loading: None,
+            stale: false,
+            files: Ok(Vec::new()),
+        };
+        changes.refresh(ctx);
+        changes
+    }
+
+    fn refresh(&mut self, ctx: &egui::Context) {
+        if self.loading.is_some() {
+            self.stale = true;
+            return;
+        }
+        let folder = self.folder.clone();
+        self.loading = Some(background(ctx, move || changes::load(&folder)));
+    }
+
+    fn receive(&mut self, ctx: &egui::Context) {
+        let Some(mut files) = self.loading.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return;
+        };
+        // Files the user has folded stay folded.
+        if let (Ok(new), Ok(old)) = (&mut files, &self.files) {
+            for file in new {
+                file.open = old
+                    .iter()
+                    .find(|f| f.path == file.path)
+                    .is_none_or(|f| f.open);
+            }
+        }
+        self.files = files;
+        self.loading = None;
+        if std::mem::take(&mut self.stale) {
+            self.refresh(ctx);
+        }
+    }
+}
+
+/// Runs `work` on its own thread and wakes the window when it is done.
+fn background<T: Send + 'static>(
+    ctx: &egui::Context,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Receiver<T> {
+    let (tx, rx) = channel();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        let _ = tx.send(work());
+        ctx.request_repaint();
+    });
+    rx
 }
 
 impl App {
     fn new(ctx: egui::Context) -> Self {
         Self {
-            ctx,
-            chat: Chat::default(),
-            cli: None,
-            folder: None,
-            recent: Vec::new(),
-            picking: None,
-            draft: String::new(),
-            focus: true,
-            form: None,
-            rows: Vec::new(),
-            rows_width: 0.0,
+            shared: Shared {
+                ctx,
+                recent: Vec::new(),
+                picking: None,
+                models: Vec::new(),
+                commands: Vec::new(),
+            },
+            sessions: vec![Session::new(0, None)],
+            current: 0,
+            next_id: 1,
+            past: Vec::new(),
+            listing: None,
+            sidebar: None,
+            changes: None,
         }
     }
 
-    /// Starts an empty conversation in `folder`.
+    fn session(&mut self) -> &mut Session {
+        &mut self.sessions[self.current]
+    }
+
+    fn show(&mut self, session: Session) {
+        self.next_id += 1;
+        self.sessions.push(session);
+        self.switch(self.sessions.len() - 1);
+    }
+
+    fn switch(&mut self, index: usize) {
+        self.current = index;
+        self.session().focus = true;
+        self.changes = None;
+    }
+
+    /// Starts an empty conversation in `folder`, in place of one that is still empty.
     fn open(&mut self, folder: PathBuf) {
-        recent::add(&mut self.recent, &folder);
+        recent::add(&mut self.shared.recent, &folder);
         // Losing the list of recent folders is not worth interrupting anyone for.
-        let _ = recent::save(&self.recent);
-        self.folder = Some(folder);
-        self.chat = Chat::default();
-        self.start(&[]);
-    }
-
-    /// Starts the CLI again and carries on with the same conversation when it can.
-    fn restart(&mut self) {
-        // Taken, so that a session that cannot be resumed is not tried twice.
-        let note = match self.chat.session.take() {
-            Some(id) => {
-                self.start(&["--resume", &id]);
-                "Restarted"
+        let _ = recent::save(&self.shared.recent);
+        let ctx = self.shared.ctx.clone();
+        if self.session().blank() {
+            self.changes = None;
+            let session = self.session();
+            if session.cli.is_none() || session.folder.as_ref() != Some(&folder) {
+                session.folder = Some(folder);
+                session.start(&ctx);
             }
-            None => {
-                self.start(&[]);
-                "Restarted. Claude does not remember the messages above."
-            }
-        };
-        if self.cli.is_some() {
-            self.chat.push(Item::Note(note.to_owned()));
+            session.focus = true;
+        } else {
+            let mut session = Session::new(self.next_id, Some(folder));
+            session.start(&ctx);
+            self.show(session);
         }
     }
 
-    fn start(&mut self, args: &[&str]) {
-        // The old process has to be gone before a new one uses the same conversation.
-        self.cli = None;
-        self.form = None;
-        self.focus = true;
-        let Some(folder) = &self.folder else { return };
-        let Some(exe) = cli::find_claude() else {
-            self.chat
-                .stopped("Claude Code is not installed, or not on PATH.");
-            return;
-        };
-        let ctx = self.ctx.clone();
-        match Cli::spawn(&exe, folder, args, move || ctx.request_repaint()) {
-            Ok(cli) => self.cli = Some(cli),
-            Err(e) => self.chat.stopped(&e.to_string()),
-        }
+    fn reopen(&mut self, past: &Past) {
+        self.show(Session::saved(self.next_id, past, &self.shared.ctx));
     }
 
     fn pick_folder(&mut self) {
-        let (tx, rx) = channel();
-        let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(rfd::FileDialog::new().pick_folder());
-            ctx.request_repaint();
-        });
-        self.picking = Some(rx);
+        let dialog = || rfd::FileDialog::new().pick_folder();
+        self.shared.picking = Some(background(&self.shared.ctx, dialog));
     }
 
-    fn send_draft(&mut self) {
-        if self.cli.is_none() || self.chat.busy.is_some() || self.draft.trim().is_empty() {
-            return;
-        }
-        let text = std::mem::take(&mut self.draft);
-        self.chat.user(&text);
-        self.tell(|c| c.prompt(&text));
-        self.focus = true;
-    }
-
-    /// Runs `f` on the CLI. A failure means its input is closed, so it has stopped.
-    fn tell(&mut self, f: impl FnOnce(&mut Cli) -> std::io::Result<()>) {
-        if let Some(cli) = &mut self.cli
-            && let Err(e) = f(cli)
-        {
-            self.cli = None;
-            self.chat.stopped(&e.to_string());
-        }
+    fn list_past(&mut self) {
+        self.listing = Some(background(&self.shared.ctx, history::list));
     }
 
     fn receive(&mut self) {
-        while let Some(event) = self.cli.as_ref().and_then(|c| c.events.try_recv().ok()) {
-            match event {
-                Event::Message(m) => {
-                    if let Some(reply) = self.chat.apply(&m) {
-                        self.tell(|c| c.send(&reply));
-                    }
-                }
-                Event::Exited(stderr) => {
-                    self.cli = None;
-                    self.chat.stopped(&stderr);
-                }
+        let mut ended = false;
+        for (i, session) in self.sessions.iter_mut().enumerate() {
+            ended |= session.receive(&mut self.shared) && i == self.current;
+        }
+        if let Some(changes) = &mut self.changes {
+            changes.receive(&self.shared.ctx);
+            if ended {
+                changes.refresh(&self.shared.ctx);
             }
         }
-        if let Some(picked) = self.picking.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.picking = None;
+        if let Some(past) = self.listing.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.listing = None;
+            self.past = past;
+        }
+        let picked = self
+            .shared
+            .picking
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(picked) = picked {
+            self.shared.picking = None;
             if let Some(folder) = picked {
                 self.open(folder);
             }
+        }
+        self.rest();
+    }
+
+    /// Stops CLIs nobody has used for a while, and lets go of conversations that are only on disk.
+    fn rest(&mut self) {
+        let mut next = None;
+        for session in &mut self.sessions {
+            match session.idle_in() {
+                Some(left) if left.is_zero() => session.cli = None,
+                Some(left) => next = next.into_iter().chain([left]).min(),
+                None => {}
+            }
+        }
+        if let Some(left) = next {
+            self.shared.ctx.request_repaint_after(left);
+        }
+        let (count, current) = (self.sessions.len(), self.session().id);
+        self.sessions.retain(|s| s.id == current || s.in_use());
+        if self.sessions.len() < count {
+            let at = self.sessions.iter().position(|s| s.id == current);
+            self.current = at.expect("the current session is kept");
+            self.list_past();
         }
     }
 }
@@ -168,9 +249,10 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             style::install(&cc.egui_ctx);
             let mut app = App::new(cc.egui_ctx.clone());
-            app.recent = recent::load();
+            app.shared.recent = recent::load();
+            app.list_past();
             let folder = std::env::args_os().nth(1).map(PathBuf::from);
-            if let Some(folder) = folder.or_else(|| app.recent.first().cloned()) {
+            if let Some(folder) = folder.or_else(|| app.shared.recent.first().cloned()) {
                 app.open(folder);
             }
             Ok(Box::new(app))
@@ -181,6 +263,7 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chat::Item;
 
     /// Draws one frame and returns the texts it painted.
     fn frame(ctx: &egui::Context, app: &mut App, time: f64, scroll: f32) -> Vec<String> {
@@ -220,8 +303,12 @@ mod tests {
         style::install(&ctx);
         let mut app = App::new(ctx.clone());
         for i in 0..500 {
-            app.chat.items.push(Item::User(format!("question {i}.")));
-            app.chat
+            app.session()
+                .chat
+                .items
+                .push(Item::User(format!("question {i}.")));
+            app.session()
+                .chat
                 .items
                 .push(Item::Assistant("The quick brown fox. ".repeat(80)));
         }
@@ -269,7 +356,7 @@ mod tests {
             events,
             ..Default::default()
         };
-        let ctx = app.ctx.clone();
+        let ctx = app.shared.ctx.clone();
         let mut output = ctx.run_ui(input, |ui| app.draw(ui));
         output.textures_delta.clear();
         let texts = output.shapes.iter().filter_map(|s| match &s.shape {
@@ -285,7 +372,8 @@ mod tests {
     /// Clicks the first text that contains `label`, then lets animations finish.
     fn click(app: &mut App, time: &mut f64, label: &str) -> Vec<String> {
         let texts = painted(app, time, vec![]);
-        let found = texts.iter().find(|(text, _)| text.contains(label));
+        let exact = texts.iter().find(|(text, _)| text == label);
+        let found = exact.or_else(|| texts.iter().find(|(text, _)| text.contains(label)));
         let pos = found
             .unwrap_or_else(|| panic!("no {label:?} in {texts:?}"))
             .1;
@@ -314,13 +402,13 @@ mod tests {
             let ctx = egui::Context::default();
             style::install(&ctx);
             let mut app = App::new(ctx);
-            app.folder = Some(PathBuf::from(r"C:\work\project"));
-            app.recent = vec![
+            app.session().folder = Some(PathBuf::from(r"C:\work\project"));
+            app.shared.recent = vec![
                 PathBuf::from(r"C:\work\project"),
                 PathBuf::from(r"C:\work\other"),
             ];
             if started {
-                app.chat.push(Item::User("hello".to_owned()));
+                app.session().chat.push(Item::User("hello".to_owned()));
             }
             let mut time = 0.0;
             painted(&mut app, &mut time, vec![]);
@@ -364,11 +452,12 @@ mod tests {
             &mut time,
             vec![egui::Event::Text("two".to_owned())],
         );
-        assert_eq!(app.draft, "one\ntwo");
+        assert_eq!(app.session().draft, "one\ntwo");
         let plain = key(egui::Key::Enter, egui::Modifiers::NONE);
         painted(&mut app, &mut time, plain);
         assert_eq!(
-            app.draft, "one\ntwo",
+            app.session().draft,
+            "one\ntwo",
             "Enter sends instead of adding a line"
         );
     }
@@ -380,7 +469,7 @@ mod tests {
         ctx.enable_accesskit();
         let mut app = App::new(ctx.clone());
         let reply = "Run this:\n\n```sh\ncargo build\n```\nThen wait.";
-        app.chat.push(Item::Assistant(reply.to_owned()));
+        app.session().chat.push(Item::Assistant(reply.to_owned()));
         let mut run = |time: f64, events| {
             let size = egui::vec2(1000.0, 720.0);
             let input = egui::RawInput {
@@ -419,8 +508,8 @@ mod tests {
         let ctx = egui::Context::default();
         style::install(&ctx);
         let mut app = App::new(ctx);
-        app.chat.user("hello");
-        app.chat.apply(&serde_json::json!({
+        app.session().chat.user("hello", 0);
+        app.session().chat.apply(&serde_json::json!({
             "type": "control_request",
             "request_id": "1",
             "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}},
@@ -431,9 +520,209 @@ mod tests {
             painted(&mut app, &mut time, key(k, egui::Modifiers::NONE));
             painted(&mut app, &mut time, vec![]);
         }
-        assert_eq!(app.chat.pending.len(), 1);
+        assert_eq!(app.session().chat.pending.len(), 1);
         // The same prompt does go away when Allow is clicked.
         click(&mut app, &mut time, "Allow");
-        assert!(app.chat.pending.is_empty());
+        assert!(app.session().chat.pending.is_empty());
+    }
+
+    /// Types into the message box.
+    fn write(app: &mut App, time: &mut f64, text: &str) {
+        painted(app, time, vec![egui::Event::Text(text.to_owned())]);
+        painted(app, time, vec![]);
+    }
+
+    fn commands(names: &[&str]) -> Vec<Command> {
+        let command = |name: &&str| Command {
+            name: (*name).to_owned(),
+            description: format!("about {name}"),
+        };
+        names.iter().map(command).collect()
+    }
+
+    #[test]
+    fn slash_commands_are_found_and_completed() {
+        let ctx = egui::Context::default();
+        style::install(&ctx);
+        let mut app = App::new(ctx);
+        app.shared.commands = commands(&["code-review", "compact", "review"]);
+        let mut time = 0.0;
+        painted(&mut app, &mut time, vec![]);
+        write(&mut app, &mut time, "/rev");
+        let names: Vec<_> = app
+            .shared
+            .matching("rev")
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(names, ["review", "code-review"]);
+        let none = egui::Modifiers::NONE;
+        painted(&mut app, &mut time, key(egui::Key::ArrowDown, none));
+        painted(&mut app, &mut time, key(egui::Key::Enter, none));
+        painted(&mut app, &mut time, vec![]);
+        assert_eq!(app.session().draft, "/code-review ");
+        // The cursor is after the command, ready for its arguments.
+        write(&mut app, &mut time, "42");
+        assert_eq!(app.session().draft, "/code-review 42");
+    }
+
+    #[test]
+    fn the_mode_and_model_menus_list_their_choices() {
+        let ctx = egui::Context::default();
+        style::install(&ctx);
+        let mut app = App::new(ctx);
+        app.shared.models = vec![Model {
+            value: "opus".to_owned(),
+            name: "Opus 9".to_owned(),
+            older: false,
+        }];
+        let mut time = 0.0;
+        painted(&mut app, &mut time, vec![]);
+        for (menu, choice) in [("Ask first", "Accept edits"), ("Model", "Opus 9")] {
+            let texts = click(&mut app, &mut time, menu);
+            assert!(texts.iter().any(|t| t.contains(choice)), "{texts:?}");
+            click(&mut app, &mut time, menu);
+        }
+    }
+
+    #[test]
+    fn pasted_pictures_are_attached_and_can_be_removed() {
+        let ctx = egui::Context::default();
+        style::install(&ctx);
+        let mut app = App::new(ctx);
+        let mut time = 0.0;
+        painted(&mut app, &mut time, vec![]);
+        let image = egui::ColorImage::filled([40, 30], egui::Color32::RED);
+        let paste = egui::Event::PasteImage(std::sync::Arc::new(image));
+        painted(&mut app, &mut time, vec![paste]);
+        assert_eq!(app.session().images.len(), 1);
+        click(&mut app, &mut time, "Image 40×30");
+        assert!(app.session().images.is_empty());
+    }
+
+    #[test]
+    fn conversations_are_listed_and_switched() {
+        let ctx = egui::Context::default();
+        style::install(&ctx);
+        let mut app = App::new(ctx);
+        app.session().chat.push(Item::User("first one".to_owned()));
+        app.session().draft = "unsent".to_owned();
+        let mut other = Session::new(app.next_id, None);
+        other.chat.push(Item::User("second one".to_owned()));
+        app.show(other);
+        let mut time = 0.0;
+        painted(&mut app, &mut time, vec![]);
+        assert_eq!(app.current, 1);
+        click(&mut app, &mut time, "first one");
+        assert_eq!(app.session().title(), "first one");
+        assert_eq!(app.session().draft, "unsent");
+        // The second has no process and nothing unsent, so it is not kept in memory.
+        assert_eq!(app.sessions.len(), 1);
+    }
+
+    #[test]
+    fn changes_are_shown_and_fold() {
+        let ctx = egui::Context::default();
+        style::install(&ctx);
+        let mut app = App::new(ctx);
+        app.session().folder = Some(PathBuf::from(r"C:\work"));
+        app.session().chat.push(Item::User("hello".to_owned()));
+        let line = (tool::Mark::Added, "a new line".to_owned());
+        app.changes = Some(Changes {
+            folder: PathBuf::from(r"C:\work"),
+            loading: None,
+            stale: false,
+            files: Ok(vec![Changed {
+                path: "src/a.rs".to_owned(),
+                added: 5000,
+                removed: 0,
+                lines: vec![line; 5000],
+                open: true,
+            }]),
+        });
+        let mut time = 0.0;
+        painted(&mut app, &mut time, vec![]);
+        let count = |texts: &[String]| texts.iter().filter(|t| t.contains("a new line")).count();
+        let texts: Vec<_> = painted(&mut app, &mut time, vec![])
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        assert!((5..60).contains(&count(&texts)), "{}", count(&texts));
+        let texts = click(&mut app, &mut time, "src/a.rs");
+        assert_eq!(count(&texts), 0);
+    }
+
+    /// Waits for the current turn to end.
+    fn finish(app: &mut App) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while app.session().chat.busy.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{:?}",
+                app.session().chat.items
+            );
+            thread::sleep(std::time::Duration::from_millis(20));
+            app.receive();
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn a_resting_conversation_stops_and_wakes_with_its_memory() {
+        let dir = std::env::temp_dir().join(format!("claude-native-rest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(egui::Context::default());
+        let ctx = app.shared.ctx.clone();
+        let session = app.session();
+        session.folder = Some(dir.clone());
+        session.model = Some("haiku".to_owned());
+        session.start(&ctx);
+        session.draft = "Remember the word pineapple. Reply ok.".to_owned();
+        session.send_draft();
+        finish(&mut app);
+        assert!(app.shared.models.len() > 2 && app.shared.commands.len() > 2);
+        app.receive();
+        assert!(app.session().cli.is_some(), "still fresh");
+
+        let long_ago = std::time::Instant::now()
+            .checked_sub(session::IDLE)
+            .unwrap();
+        app.session().touched = long_ago;
+        app.session().chat.background = 1;
+        app.receive();
+        assert!(
+            app.session().cli.is_some(),
+            "background work is not interrupted"
+        );
+        app.session().chat.background = 0;
+        app.receive();
+        assert!(app.session().cli.is_none(), "resting");
+
+        // The same conversation as the list of saved ones shows it.
+        let id = app.session().chat.session.clone();
+        let past = history::list()
+            .into_iter()
+            .find(|p| Some(&p.id) == id.as_ref());
+        let past = past.expect("listed");
+        assert_eq!(past.folder, dir);
+        assert!(past.title.contains("pineapple"), "{}", past.title);
+        app.reopen(&past);
+        while app.session().loading.is_some() {
+            app.receive();
+        }
+        assert!(app.session().cli.is_none(), "reading starts nothing");
+        let first = Item::User("Remember the word pineapple. Reply ok.".to_owned());
+        assert_eq!(app.session().chat.items[0], first);
+
+        let session = app.session();
+        session.model = Some("haiku".to_owned());
+        session.draft = "Which word? Reply with only it.".to_owned();
+        session.wake(&ctx);
+        session.send_draft();
+        finish(&mut app);
+        let last = format!("{:?}", app.session().chat.items.last()).to_lowercase();
+        drop(app);
+        history::forget(&dir);
+        assert!(last.contains("pineapple"), "{last}");
     }
 }

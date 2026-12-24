@@ -8,19 +8,26 @@ A small native Windows window for [Claude Code](https://code.claude.com/docs), w
 
 ## Status
 
-Early, but usable for one conversation at a time:
+Early, but it covers everyday use:
 
+- several conversations at once, with a list of the ones that are running, waiting for you, or saved
+- saved conversations open straight away, because Claude Code only starts when you begin to type
+- conversations left alone for 10 minutes stop Claude Code to free its memory, and pick up where they were on the next message
 - formatted replies that appear as they are written, with a copy button on code blocks
-- stopping a reply partway
 - tool calls you can open to see the input and output
-- **Allow** and **Deny** for anything that needs permission, showing the command or the edit
+- **Allow** and **Deny** for anything that needs permission, showing the command, edit or plan
+- menus for the model and the permission mode, using the models your Claude Code offers
+- **Changes**, a view of what differs from the last git commit
+- `/` for commands and skills, and Ctrl+V for pictures
 - Claude's multiple-choice questions
-- a menu of recent folders
 - context and plan usage under the message box
 - restart after a crash or an expired login, keeping the conversation
 - Claude Code and its MCP servers end when the window closes or crashes
 
-Not there yet: reopening old conversations, choosing a model or permission mode, "always allow", pasting images.
+Not there yet: "always allow", the mode that skips all permission prompts, searching saved conversations, dropping files in.
+
+Saved conversations are the ones Claude Code keeps in `~/.claude/projects`, including those from the terminal and the desktop app. This app only reads them. Do not carry on with one in two windows at once.
+
 ## Memory
 
 Private memory on one Windows 11 PC with an NVIDIA GPU, from single readings:
@@ -29,7 +36,7 @@ Private memory on one Windows 11 PC with an NVIDIA GPU, from single readings:
 |---|---|
 | Window, short chat | 44 to 86 MB |
 | Window, 1,500 formatted messages | 43 to 88 MB |
-| Claude Code itself | about 220 MB, plus any MCP servers |
+| Claude Code itself, for each conversation in use | about 220 MB, plus any MCP servers |
 
 ## Run it
 
@@ -41,7 +48,7 @@ cd claude-native
 cargo run --release -- "C:\path\to\your\project"
 ```
 
-Without a folder it opens the last one you used, or lets you choose. This is real Claude Code: whatever you allow happens in that folder, and it uses your Claude account. It always starts in the mode that asks for permission, but your own Claude Code allow rules still apply.
+Without a folder it opens the last one you used, or lets you choose. This is real Claude Code: whatever you allow happens in that folder, and it uses your Claude account. A conversation always opens in the mode that asks for permission, but your own Claude Code allow rules still apply.
 
 ## Tests
 
@@ -58,6 +65,10 @@ The second command also runs tests against the real CLI. They need a login, use 
 |---|---|
 | `src/cli.rs` | Starts `claude`, exchanges JSON lines with it, and ends everything it started |
 | `src/chat.rs` | Turns those messages into a conversation and tracks permission requests |
+| `src/session.rs` | Holds one open conversation, and stops and wakes its CLI |
+| `src/history.rs` | Lists and reads saved conversations |
+| `src/changes.rs` | Asks git what has changed |
+| `src/image.rs` | Prepares pasted pictures |
 | `src/tool.rs` | Describes a tool call in words and lines |
 | `src/recent.rs` | Remembers recent folders |
 | `src/view.rs`, `src/style.rs` | Draw the window |

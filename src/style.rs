@@ -7,6 +7,7 @@ use fastframe_ui::{BaseColors, Colors, Theme};
 use std::sync::Arc;
 
 pub const PAGE: Color32 = Color32::from_rgb(0x19, 0x19, 0x19);
+pub const SIDE: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x1f);
 pub const BUBBLE: Color32 = Color32::from_rgb(0x25, 0x25, 0x25);
 pub const FIELD: Color32 = Color32::from_rgb(0x30, 0x30, 0x30);
 pub const EDGE: Color32 = Color32::from_rgb(0x40, 0x40, 0x40);
@@ -46,7 +47,7 @@ pub fn install(ctx: &egui::Context) {
 
     let base = BaseColors {
         window: PAGE,
-        panel: Color32::from_rgb(0x1f, 0x1f, 0x1f),
+        panel: SIDE,
         surface: FIELD,
         surface_hover: EDGE,
         surface_active: Color32::from_rgb(0x4a, 0x4a, 0x4a),

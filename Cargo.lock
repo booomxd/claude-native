@@ -340,6 +340,7 @@ dependencies = [
  "fastframe-fonts",
  "fastframe-text",
  "fastframe-ui",
+ "image",
  "rfd",
  "serde_json",
  "windows-sys 0.61.2",
