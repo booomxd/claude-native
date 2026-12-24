@@ -180,6 +180,19 @@ pub fn age(then: SystemTime) -> String {
 
 /// Deletes what Claude Code saved about a test's own folder.
 #[cfg(test)]
+impl Past {
+    pub fn sample(id: &str, title: &str, folder: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            folder: PathBuf::from(folder),
+            changed: SystemTime::now(),
+            file: PathBuf::new(),
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn forget(folder: &Path) {
     let name = encoded(folder.to_str().unwrap());
     assert!(name.contains("claude-native-"), "only for test folders");

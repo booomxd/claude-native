@@ -6,6 +6,7 @@ use crate::cli::Cli;
 use crate::glass;
 use crate::history::{self, Past};
 use crate::image::Picture;
+use crate::organize::{ARCHIVE, Note};
 use crate::session::{Command, Session};
 use crate::style::{
     self, ACCENT, ACCENT_TEXT, BUBBLE, CODE, EDGE, FIELD, GREEN, MUTED, PAGE, RED, SIDE, TEXT,
@@ -17,11 +18,12 @@ use eframe::egui::{
     Sense, Stroke, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2, vec2,
 };
 use fastframe_ui::{
-    Button, DropdownButton, Icon, Menu, MenuItem, MenuItemConfiguration, MenuStyle, MenuUi,
+    Button, DropdownButton, Icon, Input, Menu, MenuItem, MenuItemConfiguration, MenuStyle, MenuUi,
     Progress, Questionnaire, QuestionnaireChoice, QuestionnaireInput, QuestionnaireItem,
     QuestionnaireState, Submenu, TextView, Textarea, input_styles, menu_styles, motion,
 };
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -36,6 +38,29 @@ const LOGIN: &str = "claude auth login";
 enum Answer {
     Permission(bool),
     Questions(Map<String, Value>),
+}
+
+/// A text field in the list of conversations, in place of what it names.
+pub struct Naming {
+    what: Named,
+    text: String,
+    /// Not on screen yet, so it still has to take the keyboard.
+    new: bool,
+}
+
+#[derive(PartialEq)]
+enum Named {
+    Chat(String),
+    /// A new group for this conversation.
+    GroupFor(String),
+    Group(String),
+}
+
+/// What was chosen in a conversation's menu.
+enum Choice {
+    Change(Note),
+    Rename,
+    NewGroup,
 }
 
 /// What a conversation asks of the app around it.
@@ -53,11 +78,19 @@ const MODES: [(&str, &str, &str); 4] = [
 ];
 
 impl App {
+    /// Whether Escape was pressed to stop the reply. In a menu or a field of the list, it only
+    /// leaves that.
+    pub fn stops(&self, ctx: &egui::Context) -> bool {
+        let elsewhere = self.naming.is_some() || self.searching || egui::Popup::is_any_open(ctx);
+        let busy = self.sessions[self.current].chat.busy.is_some();
+        busy && !elsewhere && ctx.input(|i| i.key_pressed(Key::Escape))
+    }
+
     pub fn draw(&mut self, ui: &mut Ui) {
         self.receive();
         let width = ui.available_width();
         let sidebar = self.sidebar.unwrap_or(width >= 860.0);
-        if ui.input(|i| i.key_pressed(Key::Escape)) && self.session().chat.busy.is_some() {
+        if self.stops(ui.ctx()) {
             self.session().tell(Cli::interrupt);
         }
         glass::backdrop(ui.painter(), ui.max_rect(), PAGE);
@@ -137,7 +170,9 @@ impl App {
                     {
                         self.new_chat();
                     }
-                    let title = RichText::new(self.session().title()).color(TEXT);
+                    let session = &self.sessions[self.current];
+                    let note = self.shelf.note(session.saved_as());
+                    let title = RichText::new(note.title(session.title())).color(TEXT);
                     ui.add(Label::new(title).truncate());
                 });
             });
@@ -177,91 +212,254 @@ impl App {
                 if new.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     self.new_chat();
                 }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+                let search = Input::search(&mut self.search).small();
+                let field = search.placeholder("Search chats").show(ui);
+                self.searching = field.response.has_focus();
+                if let Some(problem) = &self.shelf.problem {
+                    let problem = format!("Changes to this list are not saved. {problem}");
+                    ui.label(RichText::new(problem).color(RED).size(SMALL));
+                }
                 self.conversations(ui);
             });
     }
 
-    /// The open conversations, then the saved ones under the folder they belong to.
+    /// Every conversation once: pinned, in a group, open, under its folder, or archived.
     fn conversations(&mut self, ui: &mut Ui) {
-        enum Row<'a> {
-            Heading(String, String),
+        enum From<'a> {
             Open(usize),
             Saved(&'a Past),
         }
-        let mut rows = Vec::new();
-        let open = |&i: &usize| !self.sessions[i].blank();
-        rows.extend((0..self.sessions.len()).rev().filter(open).map(Row::Open));
-        if !rows.is_empty() {
-            rows.insert(0, Row::Heading("Open".to_owned(), String::new()));
+        struct Entry<'a> {
+            from: From<'a>,
+            id: Option<&'a str>,
+            note: &'a Note,
+            title: &'a str,
         }
-        // Folders come in the order they were last used.
-        let mut folders: Vec<(String, Vec<&Past>)> = Vec::new();
+        struct Section<'a> {
+            rank: u8,
+            key: String,
+            name: String,
+            path: String,
+            entries: Vec<Entry<'a>>,
+        }
+        enum Row<'a> {
+            /// The section, and whether it is folded.
+            Heading(&'a Section<'a>, bool),
+            Chat(&'a Entry<'a>),
+        }
+
+        let query = self.search.trim().to_lowercase();
+        let mut sections: Vec<Section> = Vec::new();
+        let mut groups = BTreeSet::new();
+        let mut add = |from, id, own, folder: Option<&Path>| {
+            let note = self.shelf.note(id);
+            let title = note.title(own);
+            if !note.group.is_empty() {
+                groups.insert(note.group.as_str());
+            }
+            let place = folder.map(folder_name).unwrap_or_default();
+            let found = |text: &str| text.to_lowercase().contains(&query);
+            if !(found(title) || found(&note.group) || found(&place)) {
+                return;
+            }
+            let named = |rank, name: &str| (rank, name.to_lowercase(), name.to_owned());
+            let mut path = String::new();
+            let (rank, key, name) = if note.archived {
+                (4, ARCHIVE.to_owned(), "Archived".to_owned())
+            } else if note.pinned {
+                named(0, "Pinned")
+            } else if !note.group.is_empty() {
+                let (rank, key, name) = named(1, &note.group);
+                (rank, format!("group {key}"), name)
+            } else if matches!(from, From::Open(_)) {
+                named(2, "Open")
+            } else {
+                path = folder.unwrap_or(Path::new("")).display().to_string();
+                // Windows does not tell capital letters apart.
+                (3, format!("folder {}", path.to_lowercase()), place)
+            };
+            let entry = Entry {
+                from,
+                id,
+                note,
+                title,
+            };
+            match sections.iter_mut().find(|s| s.key == key) {
+                Some(section) => section.entries.push(entry),
+                None => sections.push(Section {
+                    rank,
+                    key,
+                    name,
+                    path,
+                    entries: vec![entry],
+                }),
+            }
+        };
+        for (i, session) in self.sessions.iter().enumerate().rev() {
+            if !session.blank() {
+                let folder = session.folder.as_deref();
+                add(From::Open(i), session.saved_as(), session.title(), folder);
+            }
+        }
         for past in &self.past {
             let is_open =
                 |s: &Session| [&s.chat.session, &s.opened].contains(&&Some(past.id.clone()));
-            if self.sessions.iter().any(is_open) {
-                continue;
-            }
-            // Windows does not tell capital letters apart.
-            let key = past.folder.to_string_lossy().to_lowercase();
-            match folders.iter_mut().find(|(folder, _)| *folder == key) {
-                Some((_, saved)) => saved.push(past),
-                None => folders.push((key, vec![past])),
+            if !self.sessions.iter().any(is_open) {
+                let id = Some(past.id.as_str());
+                add(From::Saved(past), id, &past.title, Some(&past.folder));
             }
         }
-        for (_, saved) in folders {
-            let folder = &saved[0].folder;
-            let path = folder.display().to_string();
-            rows.push(Row::Heading(folder_name(folder), path));
-            rows.extend(saved.into_iter().map(Row::Saved));
+        // Groups go by name. Folders stay in the order they were last used.
+        sections.sort_by(|a, b| {
+            let name = |s: &Section| (s.rank == 1).then(|| s.key.clone());
+            (a.rank, name(a)).cmp(&(b.rank, name(b)))
+        });
+        let mut groups: Vec<&str> = groups.into_iter().collect();
+        groups.sort_by_key(|g| g.to_lowercase());
+
+        let mut rows = Vec::new();
+        for section in &sections {
+            let folded = query.is_empty() && self.shelf.folded(&section.key);
+            rows.push(Row::Heading(section, folded));
+            // The one on screen and those at work stay in sight.
+            let stays = |entry: &&Entry| match entry.from {
+                From::Open(i) => i == self.current || !state(&self.sessions[i]).1.is_empty(),
+                From::Saved(_) => false,
+            };
+            let entries = section.entries.iter();
+            rows.extend(entries.filter(|e| !folded || stays(e)).map(Row::Chat));
         }
 
         const ROW: f32 = 30.0;
-        let (mut switch, mut reopen) = (None, None);
+        let (mut switch, mut reopen, mut fold) = (None, None, None);
+        let (mut change, mut regroup, mut name) = (None, None, None);
         ui.spacing_mut().item_spacing.y = 2.0;
+        if rows.is_empty() && !query.is_empty() {
+            ui.add_space(12.0);
+            let nothing = RichText::new("No chats found").color(MUTED).size(SMALL);
+            ui.vertical_centered(|ui| ui.label(nothing));
+        }
         let area = ScrollArea::vertical().auto_shrink(false);
         area.show_rows(ui, ROW, rows.len(), |ui, range| {
             for row in &rows[range] {
-                match row {
-                    Row::Heading(name, path) => {
-                        let size = vec2(ui.available_width(), ROW);
-                        let bottom = Layout::left_to_right(Align::Max);
-                        ui.allocate_ui_with_layout(size, bottom, |ui| {
-                            ui.set_height(ROW);
-                            ui.add_space(10.0);
-                            let name = RichText::new(name).color(MUTED).size(SMALL);
-                            let label = ui.add(Label::new(name).truncate().selectable(false));
-                            if !path.is_empty() {
-                                label.on_hover_text(path);
-                            }
-                        });
+                let naming = self.naming.as_ref().map(|n| &n.what);
+                let edited = match (row, naming) {
+                    (Row::Heading(s, _), Some(Named::Group(group))) => {
+                        s.rank == 1 && s.name == *group
                     }
-                    Row::Open(i) => {
-                        let session = &self.sessions[*i];
-                        let (dot, state) = if !session.chat.pending.is_empty() {
-                            (ACCENT_TEXT, "Waiting")
-                        } else if session.chat.busy.is_some() {
-                            (GREEN, "Working…")
-                        } else if session.chat.background > 0 {
-                            (GREEN, "In background")
-                        } else {
-                            (MUTED, "")
-                        };
-                        let current = *i == self.current;
-                        if conversation(ui, ROW, session.title(), state, Some(dot), current) {
-                            switch = Some(*i);
+                    (Row::Chat(e), Some(Named::Chat(id) | Named::GroupFor(id))) => e.id == Some(id),
+                    _ => false,
+                };
+                if edited {
+                    name = name_field(ui, ROW, &mut self.naming);
+                    continue;
+                }
+                match row {
+                    Row::Heading(section, folded) => {
+                        let id = ui.scope_id().with(&section.key);
+                        let count = section.entries.len();
+                        let heading = heading(ui, id, ROW, &section.name, count, *folded);
+                        if heading.clicked() && query.is_empty() {
+                            fold = Some(section.key.clone());
+                        }
+                        if section.rank == 1 {
+                            let menu = Menu::new().style(&Clear).min_width(170.0);
+                            menu.show_context(&heading, |menu| {
+                                frosted(menu, |menu| {
+                                    if menu.item("Rename group").clicked() {
+                                        let what = Named::Group(section.name.clone());
+                                        self.naming = Some(Naming {
+                                            what,
+                                            text: section.name.clone(),
+                                            new: true,
+                                        });
+                                    }
+                                    if menu.item("Ungroup chats").clicked() {
+                                        regroup = Some((section.name.clone(), String::new()));
+                                    }
+                                })
+                            });
+                        }
+                        if !section.path.is_empty() {
+                            heading.on_hover_text(&section.path);
                         }
                     }
-                    Row::Saved(past) => {
-                        let age = history::age(past.changed);
-                        if conversation(ui, ROW, &past.title, &age, None, false) {
-                            reopen = Some((*past).clone());
+                    Row::Chat(entry) => {
+                        let (about, dot, current) = match entry.from {
+                            From::Open(i) => {
+                                let (dot, about) = state(&self.sessions[i]);
+                                (about.to_owned(), Some(dot), i == self.current)
+                            }
+                            From::Saved(past) => (history::age(past.changed), None, false),
+                        };
+                        let id = match (entry.id, &entry.from) {
+                            (Some(id), _) => ui.scope_id().with(id),
+                            (None, From::Open(i)) => ui.scope_id().with(self.sessions[*i].id),
+                            (None, From::Saved(_)) => unreachable!("saved ones have an id"),
+                        };
+                        // It cannot be found again until Claude Code has named it.
+                        let menu = entry.id.map(|_| id.with("menu"));
+                        let row =
+                            conversation(ui, id, menu, ROW, entry.title, &about, dot, current);
+                        if row.clicked() {
+                            match entry.from {
+                                From::Open(i) => switch = Some(i),
+                                From::Saved(past) => reopen = Some(past.clone()),
+                            }
+                        }
+                        let (Some(id), Some(menu)) = (entry.id, menu) else {
+                            continue;
+                        };
+                        let start = |what, text: &str| {
+                            Some(Naming {
+                                what,
+                                text: text.to_owned(),
+                                new: true,
+                            })
+                        };
+                        match chat_menu(&row, menu, entry.note, &groups) {
+                            Some(Choice::Change(note)) => change = Some((id.to_owned(), note)),
+                            Some(Choice::Rename) => {
+                                self.naming = start(Named::Chat(id.to_owned()), entry.title);
+                            }
+                            Some(Choice::NewGroup) => {
+                                self.naming = start(Named::GroupFor(id.to_owned()), "");
+                            }
+                            None => {}
                         }
                     }
                 }
             }
         });
+
+        if let Some((what, text)) = name {
+            let text = text.trim().to_owned();
+            match what {
+                Named::Chat(id) => {
+                    let mut note = self.shelf.note(Some(&id)).clone();
+                    note.name = text;
+                    change = Some((id, note));
+                }
+                // Nothing typed means nothing decided.
+                _ if text.is_empty() => {}
+                Named::GroupFor(id) => {
+                    let mut note = self.shelf.note(Some(&id)).clone();
+                    note.group = text;
+                    change = Some((id, note));
+                }
+                Named::Group(old) => regroup = Some((old, text)),
+            }
+        }
+        if let Some((id, note)) = change {
+            self.shelf.set(id, note);
+        }
+        if let Some((old, new)) = regroup {
+            self.shelf.regroup(&old, &new);
+        }
+        if let Some(section) = fold {
+            self.shelf.fold(section);
+        }
         if let Some(i) = switch {
             self.switch(i);
         }
@@ -822,19 +1020,151 @@ fn column<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     shown.inner
 }
 
-/// One row in the list of conversations. Returns whether it was clicked.
+/// The colour and word for what an open conversation is doing.
+fn state(session: &Session) -> (Color32, &'static str) {
+    if !session.chat.pending.is_empty() {
+        (ACCENT_TEXT, "Waiting")
+    } else if session.chat.busy.is_some() {
+        (GREEN, "Working…")
+    } else if session.chat.background > 0 {
+        (GREEN, "In background")
+    } else {
+        (MUTED, "")
+    }
+}
+
+/// The menu for one conversation in the list.
+fn chat_menu(row: &egui::Response, id: egui::Id, note: &Note, groups: &[&str]) -> Option<Choice> {
+    let mut choice = None;
+    let changed = |edit: &dyn Fn(&mut Note)| {
+        let mut note = note.clone();
+        edit(&mut note);
+        Some(Choice::Change(note))
+    };
+    let menu = Menu::new().id(id).style(&Clear).min_width(180.0);
+    menu.show_context(row, |menu| {
+        frosted(menu, |menu| {
+            let pin = if note.pinned { "Unpin" } else { "Pin" };
+            if menu.item(pin).clicked() {
+                choice = changed(&|n| n.pinned = !n.pinned);
+            }
+            if menu.item("Rename").clicked() {
+                choice = Some(Choice::Rename);
+            }
+            menu.submenu("Move to group", |menu| {
+                frosted(menu, |menu| {
+                    for &group in groups {
+                        let item = MenuItem::new(group).checked(note.group == group);
+                        if menu.add(item).clicked() {
+                            choice = changed(&|n| n.group = group.to_owned());
+                        }
+                    }
+                    if !groups.is_empty() {
+                        menu.separator();
+                    }
+                    if menu.item("New group…").clicked() {
+                        choice = Some(Choice::NewGroup);
+                    }
+                    if !note.group.is_empty() && menu.item("Remove from group").clicked() {
+                        choice = changed(&|n| n.group.clear());
+                    }
+                })
+            });
+            menu.separator();
+            let archive = if note.archived {
+                "Unarchive"
+            } else {
+                "Archive"
+            };
+            if menu.item(archive).clicked() {
+                choice = changed(&|n| n.archived = !n.archived);
+            }
+        })
+    });
+    choice
+}
+
+/// The field for a name in the list. Returns what was named, and its name, once it is done.
+fn name_field(ui: &mut Ui, height: f32, naming: &mut Option<Naming>) -> Option<(Named, String)> {
+    let field = naming.as_mut()?;
+    let hint = match field.what {
+        Named::Chat(_) => "Chat name",
+        _ => "Group name",
+    };
+    let id = ui.scope_id().with("name");
+    let new = std::mem::take(&mut field.new);
+    let size = vec2(ui.available_width(), height);
+    let shown = ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+        ui.set_height(height);
+        let input = Input::new(&mut field.text).id(id).small();
+        input.select_all(new).placeholder(hint).show(ui)
+    });
+    let shown = shown.inner;
+    if !shown.submitted && !shown.response.lost_focus() {
+        return None;
+    }
+    let done = naming.take()?;
+    let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
+    (!cancelled).then_some((done.what, done.text))
+}
+
+/// The name above a section of the list, which folds it when clicked.
+fn heading(
+    ui: &mut Ui,
+    id: egui::Id,
+    height: f32,
+    name: &str,
+    count: usize,
+    folded: bool,
+) -> egui::Response {
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
+    let row = ui.interact(rect, id, Sense::click());
+    row.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, true, !folded, name)
+    });
+    if row.has_focus() {
+        let stroke = Stroke::new(1.0, ACCENT_TEXT);
+        ui.painter()
+            .rect_stroke(rect, 8, stroke, egui::StrokeKind::Inside);
+    }
+    let inner = rect.shrink2(vec2(10.0, 3.0));
+    let right = Layout::right_to_left(Align::Max);
+    let mut line = ui.new_child(UiBuilder::new().max_rect(inner).layout(right));
+    if folded || row.hovered() || row.has_focus() {
+        let icon = if folded {
+            Icon::ChevronRight
+        } else {
+            Icon::ChevronDown
+        };
+        line.add(icon.size(14.0).color(MUTED));
+    }
+    let small = |text: &str| Label::new(RichText::new(text).color(MUTED).size(SMALL));
+    if folded {
+        line.add(small(&count.to_string()).selectable(false));
+    }
+    line.with_layout(Layout::left_to_right(Align::Max), |ui| {
+        ui.add(small(name).truncate().selectable(false));
+    });
+    row.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// One row in the list of conversations. While the pointer is on it, a button opens `menu`.
+#[allow(clippy::too_many_arguments)]
 fn conversation(
     ui: &mut Ui,
+    id: egui::Id,
+    menu: Option<egui::Id>,
     height: f32,
     title: &str,
     about: &str,
     dot: Option<Color32>,
     current: bool,
-) -> bool {
-    let size = vec2(ui.available_width(), height);
-    let (rect, row) = ui.allocate_exact_size(size, Sense::click());
+) -> egui::Response {
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
+    let row = ui.interact(rect, id, Sense::click());
     row.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, title));
-    if current || row.hovered() {
+    let menu = menu.filter(|m| row.contains_pointer() || egui::Popup::is_id_open(ui.ctx(), *m));
+    if current || row.hovered() || menu.is_some() {
         let fill = if current { FIELD } else { BUBBLE };
         ui.painter().rect_filled(rect, 8, fill);
     }
@@ -851,13 +1181,24 @@ fn conversation(
     }
     let right = Layout::right_to_left(Align::Center);
     let mut line = ui.new_child(UiBuilder::new().max_rect(inner).layout(right));
-    let about = RichText::new(about).color(MUTED).size(11.5);
-    line.add(Label::new(about).selectable(false));
+    if let Some(menu) = menu {
+        let (_, dots) = line.allocate_space(vec2(16.0, 16.0));
+        let more = ui.interact(dots.expand(6.0), id.with("more"), Sense::click());
+        more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Chat options"));
+        let color = if more.hovered() { TEXT } else { MUTED };
+        Icon::Ellipsis.paint(ui.painter(), dots, color);
+        if more.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            Menu::open_at(ui.ctx(), menu, dots.left_bottom() + vec2(0.0, 6.0));
+        }
+    } else {
+        let about = RichText::new(about).color(MUTED).size(11.5);
+        line.add(Label::new(about).selectable(false));
+    }
     line.with_layout(Layout::left_to_right(Align::Center), |ui| {
         let title = RichText::new(title).color(TEXT);
         ui.add(Label::new(title).truncate().selectable(false));
     });
-    row.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    row.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn show_changes(ui: &mut Ui, changes: &mut Changes) {

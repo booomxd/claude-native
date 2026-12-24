@@ -11,6 +11,7 @@ A small native Windows window for [Claude Code](https://code.claude.com/docs), w
 Early, but it covers everyday use:
 
 - several conversations at once, with a list of the open ones and the saved ones, grouped by folder
+- pin, rename, group, archive and search conversations: use the ⋯ button on a row, or right-click it
 - saved conversations open straight away, because Claude Code only starts when you begin to type
 - conversations left alone for 10 minutes stop Claude Code to free its memory, and pick up where they were on the next message
 - formatted replies that appear as they are written, with a copy button on code blocks
@@ -72,6 +73,7 @@ The second command also runs tests against the real CLI. They need a login, use 
 | `src/image.rs` | Prepares pasted pictures |
 | `src/glass.rs` | Draws the frosted glass |
 | `src/tool.rs` | Describes a tool call in words and lines |
+| `src/organize.rs` | Remembers names, pins, groups and the archive, in the app's own file |
 | `src/recent.rs` | Remembers recent folders |
 | `src/view.rs`, `src/style.rs` | Draw the window |
 | `src/main.rs` | Connects them |

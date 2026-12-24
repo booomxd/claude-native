@@ -104,6 +104,11 @@ impl Session {
         first.unwrap_or_default()
     }
 
+    /// What Claude Code calls this conversation, once it has one.
+    pub fn saved_as(&self) -> Option<&str> {
+        self.chat.session.as_deref().or(self.opened.as_deref())
+    }
+
     /// Whether nothing has been said yet.
     pub fn blank(&self) -> bool {
         self.chat.items.is_empty() && self.loading.is_none()

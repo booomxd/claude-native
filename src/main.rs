@@ -6,6 +6,7 @@ mod cli;
 mod glass;
 mod history;
 mod image;
+mod organize;
 mod recent;
 mod session;
 mod style;
@@ -28,6 +29,13 @@ struct App {
     next_id: u64,
     past: Vec<Past>,
     listing: Option<Receiver<Vec<Past>>>,
+    shelf: organize::Shelf,
+    /// What the list of conversations is searched for.
+    search: String,
+    /// Whether the search field had the keyboard on the last frame.
+    searching: bool,
+    /// What is being named in the list of conversations.
+    naming: Option<view::Naming>,
     /// Whether the user wants the list of conversations. Until they say, it depends on the width.
     sidebar: Option<bool>,
     /// Set while the changes are on screen instead of the conversation.
@@ -128,6 +136,10 @@ impl App {
             next_id: 1,
             past: Vec::new(),
             listing: None,
+            shelf: organize::Shelf::default(),
+            search: String::new(),
+            searching: false,
+            naming: None,
             sidebar: None,
             changes: None,
         }
@@ -256,6 +268,7 @@ fn main() -> eframe::Result {
             style::install(&cc.egui_ctx);
             glass::install(&cc.egui_ctx, cc.gl.as_ref());
             let mut app = App::new(cc.egui_ctx.clone());
+            app.shelf = organize::Shelf::load();
             app.shared.recent = recent::load();
             app.list_past();
             let folder = std::env::args_os().nth(1).map(PathBuf::from);
@@ -393,6 +406,10 @@ mod tests {
         let pos = found
             .unwrap_or_else(|| panic!("no {label:?} in {texts:?}"))
             .1;
+        press(app, time, pos)
+    }
+
+    fn press(app: &mut App, time: &mut f64, pos: egui::Pos2) -> Vec<String> {
         painted(app, time, vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             let button = egui::Event::PointerButton {
@@ -580,6 +597,104 @@ mod tests {
         // The cursor is after the command, ready for its arguments.
         write(&mut app, &mut time, "42");
         assert_eq!(app.session().draft, "/code-review 42");
+    }
+
+    /// Presses `pressed` and returns whether that would stop the reply.
+    fn escape_stops(app: &mut App, time: &mut f64, pressed: egui::Key) -> bool {
+        *time += 0.05;
+        let size = egui::vec2(1000.0, 720.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            time: Some(*time),
+            events: key(pressed, egui::Modifiers::NONE),
+            ..Default::default()
+        };
+        let mut stops = false;
+        let ctx = app.shared.ctx.clone();
+        let mut output = ctx.run_ui(input, |ui| {
+            stops |= app.stops(ui.ctx());
+            app.draw(ui);
+        });
+        output.textures_delta.clear();
+        stops
+    }
+
+    #[test]
+    fn chats_are_pinned_named_grouped_archived_and_found() {
+        let ctx = egui::Context::default();
+        style::install(&ctx);
+        let mut app = App::new(ctx);
+        let past = |id: &str, title: &str| Past::sample(id, title, r"C:\work\site");
+        app.past = vec![past("a", "alpha"), past("b", "beta"), past("c", "gamma")];
+        let mut time = 0.0;
+        let none = egui::Modifiers::NONE;
+        painted(&mut app, &mut time, vec![]);
+        // Opens the menu of the chat called `title` with its button.
+        let menu = |app: &mut App, time: &mut f64, title: &str| {
+            let texts = painted(app, time, vec![]);
+            let row = texts.iter().find(|(text, _)| text == title);
+            let y = row.unwrap_or_else(|| panic!("no {title} in {texts:?}")).1.y;
+            press(app, time, egui::pos2(224.0, y));
+        };
+        let order = |app: &mut App, time: &mut f64, names: &[&str]| {
+            let texts = painted(app, time, vec![]);
+            let at = |name: &&str| texts.iter().position(|(t, _)| t == name);
+            let places: Vec<_> = names.iter().map(at).collect();
+            assert!(places.iter().all(Option::is_some), "{names:?} in {texts:?}");
+            assert!(places.is_sorted(), "{names:?} in {texts:?}");
+        };
+        let shows = |app: &mut App, time: &mut f64, name: &str| {
+            painted(app, time, vec![]).iter().any(|(t, _)| t == name)
+        };
+
+        order(&mut app, &mut time, &["site", "alpha", "beta", "gamma"]);
+        menu(&mut app, &mut time, "gamma");
+        click(&mut app, &mut time, "Pin");
+        order(&mut app, &mut time, &["Pinned", "gamma", "site", "alpha"]);
+
+        // Escape leaves a name as it was, and does not stop the reply being written.
+        app.session().chat.user("hello", 0);
+        for (end, name) in [(egui::Key::Escape, "beta"), (egui::Key::Enter, "delta")] {
+            menu(&mut app, &mut time, "beta");
+            click(&mut app, &mut time, "Rename");
+            write(&mut app, &mut time, "delta");
+            assert!(!escape_stops(&mut app, &mut time, end));
+            let texts = painted(&mut app, &mut time, vec![]);
+            assert!(texts.iter().any(|(t, _)| t == name), "{name}: {texts:?}");
+            assert!(app.naming.is_none());
+        }
+        assert_eq!(app.session().draft, "");
+
+        menu(&mut app, &mut time, "alpha");
+        click(&mut app, &mut time, "Move to group");
+        click(&mut app, &mut time, "New group…");
+        write(&mut app, &mut time, "Work");
+        painted(&mut app, &mut time, key(egui::Key::Enter, none));
+        order(
+            &mut app,
+            &mut time,
+            &["Pinned", "gamma", "Work", "alpha", "site", "delta"],
+        );
+        click(&mut app, &mut time, "Work");
+        assert!(!shows(&mut app, &mut time, "alpha"), "folded");
+        click(&mut app, &mut time, "Work");
+        assert!(shows(&mut app, &mut time, "alpha"));
+
+        menu(&mut app, &mut time, "delta");
+        click(&mut app, &mut time, "Archive");
+        assert!(shows(&mut app, &mut time, "Archived"));
+        assert!(!shows(&mut app, &mut time, "delta"));
+        click(&mut app, &mut time, "Search chats");
+        write(&mut app, &mut time, "DEL");
+        assert!(shows(&mut app, &mut time, "delta"), "also in the archive");
+        assert!(!shows(&mut app, &mut time, "alpha"));
+
+        // Escape first clears the search, then leaves it, and only then stops the reply.
+        for stops in [false, false, true] {
+            assert_eq!(escape_stops(&mut app, &mut time, egui::Key::Escape), stops);
+            painted(&mut app, &mut time, vec![]);
+            assert!(shows(&mut app, &mut time, "alpha"));
+        }
     }
 
     #[test]
