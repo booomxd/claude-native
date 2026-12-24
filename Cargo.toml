@@ -9,6 +9,9 @@ repository = "https://github.com/booomxd/claude-native"
 
 [dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts"] }
+fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
 fastframe-ui = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0", default-features = false }
+rfd = { version = "0.18", default-features = false }
 serde_json = "1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

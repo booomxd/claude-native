@@ -35,8 +35,19 @@ impl Cli {
         extra_args: &[&str],
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
+        Self::spawn_with(exe, cwd, extra_args, wake, |_| {})
+    }
+
+    fn spawn_with(
+        exe: &Path,
+        cwd: &Path,
+        extra_args: &[&str],
+        wake: impl Fn() + Send + 'static,
+        configure: impl FnOnce(&mut Command),
+    ) -> io::Result<Self> {
         let job = Job::new()?;
-        let mut child = Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .args(["-p", "--verbose", "--include-partial-messages"])
             .args([
                 "--input-format",
@@ -55,8 +66,9 @@ impl Cli {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
+            .creation_flags(CREATE_NO_WINDOW);
+        configure(&mut command);
+        let mut child = command.spawn()?;
         // shortcut: a child the CLI starts before this line escapes the job; spawn suspended if that ever shows up.
         if let Err(e) = job.add(&child) {
             let _ = child.kill();
@@ -259,7 +271,7 @@ mod live {
         chat.user(text);
         cli.prompt(text).unwrap();
         pump(&mut cli, &mut chat, "a permission request", |c| {
-            !c.pending.is_empty() || !c.busy
+            !c.pending.is_empty() || c.busy.is_none()
         });
         assert_eq!(chat.pending.len(), 1, "{:?}", chat.items);
         assert!(
@@ -274,7 +286,7 @@ mod live {
     fn allow_writes_the_file() {
         let (mut cli, mut chat, dir) = write_request("allow");
         cli.send(&chat.answer(true).unwrap()).unwrap();
-        pump(&mut cli, &mut chat, "the turn to end", |c| !c.busy);
+        pump(&mut cli, &mut chat, "the turn to end", |c| c.busy.is_none());
         assert_eq!(
             std::fs::read_to_string(dir.join("probe.txt"))
                 .unwrap()
@@ -289,7 +301,7 @@ mod live {
         let (mut cli, mut chat, dir) = write_request("deny");
         cli.send(&chat.answer(false).unwrap()).unwrap();
         pump(&mut cli, &mut chat, "the turn to end", |c| {
-            !c.busy || !c.pending.is_empty()
+            c.busy.is_none() || !c.pending.is_empty()
         });
         assert!(!dir.join("probe.txt").exists());
     }
@@ -304,12 +316,14 @@ mod live {
         chat.user(text);
         cli.prompt(text).unwrap();
         pump(&mut cli, &mut chat, "streamed text", |c| {
-            c.streaming() || !c.busy
+            c.streaming() || c.busy.is_none()
         });
-        assert!(chat.busy, "{:?}", chat.items);
+        assert!(chat.busy.is_some(), "{:?}", chat.items);
         let stopped = Instant::now();
         cli.interrupt().unwrap();
-        pump(&mut cli, &mut chat, "the turn to stop", |c| !c.busy);
+        pump(&mut cli, &mut chat, "the turn to stop", |c| {
+            c.busy.is_none()
+        });
         assert!(
             stopped.elapsed() < Duration::from_secs(10),
             "took {:?}",
@@ -319,9 +333,87 @@ mod live {
         let before = chat.items.len();
         chat.user("Reply with the single word: ready");
         cli.prompt("Reply with the single word: ready").unwrap();
-        pump(&mut cli, &mut chat, "a second reply", |c| !c.busy);
+        pump(&mut cli, &mut chat, "a second reply", |c| c.busy.is_none());
         let reply = format!("{:?}", &chat.items[before + 1..]).to_lowercase();
         assert!(reply.contains("ready"), "{reply}");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_question_gets_its_answer() {
+        let mut cli = Cli::spawn(
+            &find_claude().unwrap(),
+            &folder("question"),
+            ISOLATED,
+            || {},
+        )
+        .unwrap();
+        let mut chat = Chat::default();
+        let text = "Use the AskUserQuestion tool to ask my favourite colour (Red or Blue). Then reply with only my answer.";
+        chat.user(text);
+        cli.prompt(text).unwrap();
+        pump(&mut cli, &mut chat, "a question", |c| {
+            !c.pending.is_empty() || c.busy.is_none()
+        });
+        let questions = chat.pending[0].questions().expect("a question");
+        let answers = [(questions[0].text.clone(), "Blue".into())];
+        let reply = chat.answer_questions(answers.into_iter().collect());
+        cli.send(&reply.unwrap()).unwrap();
+        pump(&mut cli, &mut chat, "the reply", |c| c.busy.is_none());
+        let last = format!("{:?}", chat.items.last());
+        assert!(last.contains("Blue"), "{last}");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_missing_login_is_recognised() {
+        let dir = folder("login");
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let mut cli = Cli::spawn_with(
+            &find_claude().unwrap(),
+            &dir,
+            ISOLATED,
+            || {},
+            |c| {
+                c.env("CLAUDE_CONFIG_DIR", &config);
+            },
+        )
+        .unwrap();
+        let mut chat = Chat::default();
+        chat.user("hi");
+        cli.prompt("hi").unwrap();
+        pump(&mut cli, &mut chat, "the failure", |c| c.busy.is_none());
+        assert!(
+            chat.items.contains(&crate::chat::Item::Login),
+            "{:?}",
+            chat.items
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn a_conversation_survives_a_restart() {
+        let dir = folder("resume");
+        let args = &ISOLATED[..ISOLATED.len() - 1]; // This one has to be saved.
+        let mut cli = Cli::spawn(&find_claude().unwrap(), &dir, args, || {}).unwrap();
+        let mut chat = Chat::default();
+        chat.user("Remember the word pineapple. Reply ok.");
+        cli.prompt("Remember the word pineapple. Reply ok.")
+            .unwrap();
+        pump(&mut cli, &mut chat, "the first reply", |c| c.busy.is_none());
+        drop(cli);
+
+        let id = chat.session.clone().expect("a session id");
+        let args = [args, &["--resume", &id]].concat();
+        let mut cli = Cli::spawn(&find_claude().unwrap(), &dir, &args, || {}).unwrap();
+        chat.user("Which word? Reply with only it.");
+        cli.prompt("Which word? Reply with only it.").unwrap();
+        pump(&mut cli, &mut chat, "the second reply", |c| {
+            c.busy.is_none()
+        });
+        let last = format!("{:?}", chat.items.last()).to_lowercase();
+        assert!(last.contains("pineapple"), "{last}");
     }
 
     #[test]
