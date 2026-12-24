@@ -338,6 +338,14 @@ mod tests {
             has(&run(&mut app, 60, 0.0), "question 499."),
             "returns to the newest message"
         );
+        run(&mut app, 100, 500.0);
+        assert!(!has(&run(&mut app, 60, 0.0), "question 499."));
+        app.session().jump = Some(0.0);
+        assert!(
+            has(&run(&mut app, 10, 0.0), "question 499."),
+            "jumps to the newest message"
+        );
+        assert_eq!(app.session().jump, None);
     }
 
     /// Draws a frame with `events` and returns each painted text with its middle.

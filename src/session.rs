@@ -3,7 +3,7 @@
 use crate::chat::{Chat, Item};
 use crate::cli::{self, Cli, Event};
 use crate::image::Picture;
-use crate::{Shared, background, history};
+use crate::{Shared, background, changes, history};
 use eframe::egui;
 use fastframe_ui::QuestionnaireState;
 use serde_json::Value;
@@ -31,6 +31,9 @@ pub struct Session {
     /// Row heights at `rows_width`: measured once shown, estimated before that.
     pub rows: Vec<f32>,
     pub rows_width: f32,
+    /// How far down to scroll, until the newest message is reached.
+    pub jump: Option<f32>,
+    branch: Option<(Instant, Option<String>)>,
     /// The model the user picked, if any, for when the CLI starts again.
     pub model: Option<String>,
     pub touched: Instant,
@@ -40,6 +43,16 @@ pub struct Session {
 }
 
 impl Session {
+    /// The git branch of the folder, looked up again every two seconds at most.
+    pub fn branch(&mut self) -> Option<String> {
+        let fresh = |(at, _): &&(Instant, _)| at.elapsed().as_secs() < 2;
+        if self.branch.as_ref().filter(fresh).is_none() {
+            let branch = self.folder.as_deref().and_then(changes::branch);
+            self.branch = Some((Instant::now(), branch));
+        }
+        self.branch.as_ref().and_then(|(_, branch)| branch.clone())
+    }
+
     pub fn new(id: u64, folder: Option<PathBuf>) -> Self {
         Self {
             id,
@@ -54,6 +67,8 @@ impl Session {
             form: None,
             rows: Vec::new(),
             rows_width: 0.0,
+            jump: None,
+            branch: None,
             model: None,
             touched: Instant::now(),
             loading: None,

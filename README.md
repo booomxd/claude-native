@@ -10,7 +10,7 @@ A small native Windows window for [Claude Code](https://code.claude.com/docs), w
 
 Early, but it covers everyday use:
 
-- several conversations at once, with a list of the ones that are running, waiting for you, or saved
+- several conversations at once, with a list of the open ones and the saved ones, grouped by folder
 - saved conversations open straight away, because Claude Code only starts when you begin to type
 - conversations left alone for 10 minutes stop Claude Code to free its memory, and pick up where they were on the next message
 - formatted replies that appear as they are written, with a copy button on code blocks

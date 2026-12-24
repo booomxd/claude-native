@@ -75,7 +75,7 @@ impl App {
                 .show(ui, |ui| {
                     column(ui, |ui| {
                         session.request(ui);
-                        action = session.composer(ui, 1, &self.shared);
+                        action = session.composer(ui, 1, "Type / for commands", &self.shared);
                     });
                 });
             egui::CentralPanel::default()
@@ -164,65 +164,86 @@ impl App {
             });
     }
 
+    /// The open conversations, then the saved ones under the folder they belong to.
     fn conversations(&mut self, ui: &mut Ui) {
-        const ROW: f32 = 42.0;
-        let open: Vec<_> = (0..self.sessions.len())
-            .rev()
-            .filter(|&i| !self.sessions[i].blank())
-            .collect();
-        let is_open = |p: &Past| {
-            let same = |s: &Session| {
-                s.chat.session.as_ref() == Some(&p.id) || s.opened.as_ref() == Some(&p.id)
-            };
-            self.sessions.iter().any(same)
-        };
-        let past: Vec<_> = self.past.iter().filter(|p| !is_open(p)).cloned().collect();
+        enum Row<'a> {
+            Heading(String, String),
+            Open(usize),
+            Saved(&'a Past),
+        }
+        let mut rows = Vec::new();
+        let open = |&i: &usize| !self.sessions[i].blank();
+        rows.extend((0..self.sessions.len()).rev().filter(open).map(Row::Open));
+        if !rows.is_empty() {
+            rows.insert(0, Row::Heading("Open".to_owned(), String::new()));
+        }
+        // Folders come in the order they were last used.
+        let mut folders: Vec<(String, Vec<&Past>)> = Vec::new();
+        for past in &self.past {
+            let is_open =
+                |s: &Session| [&s.chat.session, &s.opened].contains(&&Some(past.id.clone()));
+            if self.sessions.iter().any(is_open) {
+                continue;
+            }
+            // Windows does not tell capital letters apart.
+            let key = past.folder.to_string_lossy().to_lowercase();
+            match folders.iter_mut().find(|(folder, _)| *folder == key) {
+                Some((_, saved)) => saved.push(past),
+                None => folders.push((key, vec![past])),
+            }
+        }
+        for (_, saved) in folders {
+            let folder = &saved[0].folder;
+            let path = folder.display().to_string();
+            rows.push(Row::Heading(folder_name(folder), path));
+            rows.extend(saved.into_iter().map(Row::Saved));
+        }
+
+        const ROW: f32 = 30.0;
         let (mut switch, mut reopen) = (None, None);
         ui.spacing_mut().item_spacing.y = 2.0;
-        ScrollArea::vertical().auto_shrink(false).show_rows(
-            ui,
-            ROW,
-            open.len() + past.len(),
-            |ui, range| {
-                for row in range {
-                    if let Some(&i) = open.get(row) {
-                        let session = &self.sessions[i];
+        let area = ScrollArea::vertical().auto_shrink(false);
+        area.show_rows(ui, ROW, rows.len(), |ui, range| {
+            for row in &rows[range] {
+                match row {
+                    Row::Heading(name, path) => {
+                        let size = vec2(ui.available_width(), ROW);
+                        let bottom = Layout::left_to_right(Align::Max);
+                        ui.allocate_ui_with_layout(size, bottom, |ui| {
+                            ui.set_height(ROW);
+                            ui.add_space(10.0);
+                            let name = RichText::new(name).color(MUTED).size(SMALL);
+                            let label = ui.add(Label::new(name).truncate().selectable(false));
+                            if !path.is_empty() {
+                                label.on_hover_text(path);
+                            }
+                        });
+                    }
+                    Row::Open(i) => {
+                        let session = &self.sessions[*i];
                         let (dot, state) = if !session.chat.pending.is_empty() {
-                            (ACCENT_TEXT, "Waiting for you")
+                            (ACCENT_TEXT, "Waiting")
                         } else if session.chat.busy.is_some() {
                             (GREEN, "Working…")
                         } else if session.chat.background > 0 {
-                            (GREEN, "Running in the background")
+                            (GREEN, "In background")
                         } else {
-                            (MUTED, "Open")
+                            (MUTED, "")
                         };
-                        let folder = session
-                            .folder
-                            .as_deref()
-                            .map(folder_name)
-                            .unwrap_or_default();
-                        let about = format!("{folder}  ·  {state}");
-                        if conversation(
-                            ui,
-                            ROW,
-                            session.title(),
-                            &about,
-                            Some(dot),
-                            i == self.current,
-                        ) {
-                            switch = Some(i);
+                        let current = *i == self.current;
+                        if conversation(ui, ROW, session.title(), state, Some(dot), current) {
+                            switch = Some(*i);
                         }
-                    } else {
-                        let p = &past[row - open.len()];
-                        let about =
-                            format!("{}  ·  {}", folder_name(&p.folder), history::age(p.changed));
-                        if conversation(ui, ROW, &p.title, &about, None, false) {
-                            reopen = Some(p.clone());
+                    }
+                    Row::Saved(past) => {
+                        let age = history::age(past.changed);
+                        if conversation(ui, ROW, &past.title, &age, None, false) {
+                            reopen = Some((*past).clone());
                         }
                     }
                 }
-            },
-        );
+            }
+        });
         if let Some(i) = switch {
             self.switch(i);
         }
@@ -244,7 +265,7 @@ impl Session {
                 );
             });
             ui.add_space(18.0);
-            self.composer(ui, 2, shared)
+            self.composer(ui, 3, "Describe a task or ask a question", shared)
         })
     }
 
@@ -346,7 +367,13 @@ impl Session {
         });
     }
 
-    fn composer(&mut self, ui: &mut Ui, rows: usize, shared: &Shared) -> Option<Action> {
+    fn composer(
+        &mut self,
+        ui: &mut Ui,
+        rows: usize,
+        hint: &str,
+        shared: &Shared,
+    ) -> Option<Action> {
         let mut action = None;
         self.palette(ui, shared);
         let frame = Frame::new()
@@ -355,19 +382,22 @@ impl Session {
             .corner_radius(14)
             .inner_margin(Margin {
                 left: 14,
-                right: 10,
+                right: 8,
                 top: 4,
-                bottom: 10,
+                bottom: 4,
             });
         frame.show(ui, |ui| {
             self.pasted(ui);
+            // The button sits beside the last line.
+            let button = 28.0;
+            let width = ui.available_width() - button - 8.0;
             let field = Textarea::new(&mut self.draft)
                 .style(&input_styles::Plain)
                 .auto_grow(rows, 10)
                 .submit_on_enter(true)
                 .focus_ring(false)
-                .width(ui.available_width())
-                .placeholder("Describe a task or ask a question")
+                .width(width)
+                .placeholder(hint)
                 .accessibility_label("Message")
                 .id_salt("message")
                 .show(ui);
@@ -384,9 +414,10 @@ impl Session {
             if !self.draft.is_empty() || !self.images.is_empty() {
                 self.wake(&shared.ctx);
             }
-            ui.add_space(4.0);
-            let row = vec2(ui.available_width(), 28.0);
-            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+            let line = field.response.rect;
+            let corner = egui::pos2(line.left() + width + 8.0 + button, line.bottom() - 4.0);
+            let place = egui::Rect::from_min_max(corner - vec2(button, button), corner);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
                 if self.chat.busy.is_some() {
                     if icon_button(ui, Icon::Square, "Stop (Esc)", EDGE, true) {
                         self.tell(Cli::interrupt);
@@ -420,7 +451,19 @@ impl Session {
             // What the menus on the right leave over, in letters.
             let room = (row.x - if wide { 530.0 } else { 270.0 }) / 8.0;
             if room >= 6.0 {
-                action = self.folder_menu(ui, shared, room as usize);
+                let room = room as usize;
+                action = self.folder_menu(ui, shared, room);
+                let name = self.folder.as_deref().map(folder_name).unwrap_or_default();
+                // The icon and the menu's arrow take about four letters.
+                let left = room.saturating_sub(name.chars().count() + 4);
+                if let Some(branch) = self.branch()
+                    && left >= 4
+                {
+                    let text = RichText::new(shorten(&branch, left))
+                        .color(MUTED)
+                        .size(SMALL);
+                    ui.label(text).on_hover_text(branch);
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
@@ -499,20 +542,16 @@ impl Session {
     }
 
     fn folder_menu(&mut self, ui: &mut Ui, shared: &Shared, longest: usize) -> Option<Action> {
-        let mut name = match &self.folder {
+        let name = match &self.folder {
             Some(folder) => folder_name(folder),
             None => "Choose a folder".to_owned(),
         };
-        if let Some((end, _)) = name.char_indices().nth(longest) {
-            name.truncate(end);
-            name.push('…');
-        }
         let mut chosen = None;
         let mut pick = false;
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(4.0);
         ui.add(Icon::Folder.size(15.0).color(MUTED));
-        DropdownButton::new(Button::ghost(name).small())
+        DropdownButton::new(Button::ghost(shorten(&name, longest)).small())
             .menu(Menu::new().min_width(260.0))
             .disabled(shared.picking.is_some())
             .show(ui, |menu| {
@@ -616,44 +655,64 @@ impl Session {
             return;
         }
         let mut restart = false;
-        ScrollArea::vertical()
+        let mut area = ScrollArea::vertical()
             .auto_shrink(false)
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                ui.add_space(GAP);
-                column(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let width = ui.available_width();
-                    if self.rows_width != width {
-                        self.rows_width = width;
-                        self.rows.clear();
+            .stick_to_bottom(true);
+        if let Some(to) = self.jump {
+            area = area.vertical_scroll_offset(to);
+        }
+        let area = area.show(ui, |ui| {
+            ui.add_space(GAP);
+            column(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let width = ui.available_width();
+                if self.rows_width != width {
+                    self.rows_width = width;
+                    self.rows.clear();
+                }
+                let count = self.chat.items.len();
+                self.rows.truncate(count);
+                for (i, item) in self.chat.items.iter_mut().enumerate() {
+                    if i == self.rows.len() {
+                        self.rows.push(estimated_height(item, width));
                     }
-                    let count = self.chat.items.len();
-                    self.rows.truncate(count);
-                    for (i, item) in self.chat.items.iter_mut().enumerate() {
-                        if i == self.rows.len() {
-                            self.rows.push(estimated_height(item, width));
-                        }
-                        // Laying out every message each frame costs hundreds of MB in a long chat.
-                        let size = vec2(width, self.rows[i]);
-                        if ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
-                            let last = i + 1 == count;
-                            let row = ui.push_id(i, |ui| {
-                                ui.set_width(width);
-                                restart |= show(ui, item, last);
-                            });
-                            self.rows[i] = row.response.rect.height();
-                        } else {
-                            ui.allocate_space(size);
-                        }
-                        ui.add_space(GAP);
+                    // Laying out every message each frame costs hundreds of MB in a long chat.
+                    let size = vec2(width, self.rows[i]);
+                    if ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
+                        let last = i + 1 == count;
+                        let row = ui.push_id(i, |ui| {
+                            ui.set_width(width);
+                            restart |= show(ui, item, last);
+                        });
+                        self.rows[i] = row.response.rect.height();
+                    } else {
+                        ui.allocate_space(size);
                     }
-                    if let Some(since) = self.chat.busy {
-                        working(ui, since, !self.chat.pending.is_empty());
-                        ui.add_space(GAP);
-                    }
-                });
+                    ui.add_space(GAP);
+                }
+                if let Some(since) = self.chat.busy {
+                    working(ui, since, !self.chat.pending.is_empty());
+                    ui.add_space(GAP);
+                }
             });
+        });
+        let view = area.inner_rect;
+        let end = area.content_size.y - view.height();
+        let away = end - area.state.clamped_offset().y;
+        if away > 120.0 {
+            let middle = egui::pos2(view.center().x, view.bottom() - 24.0);
+            let place = egui::Rect::from_center_size(middle, vec2(28.0, 28.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
+                if icon_button(ui, Icon::ArrowDown, "Newest message", EDGE, true) {
+                    self.jump = Some(end);
+                }
+            });
+        }
+        // Heights are estimates until a message is shown, so the end can move on the way there.
+        self.jump = self.jump.filter(|_| away > 0.5).map(|_| end);
+        if self.jump.is_some() {
+            ui.ctx().request_repaint();
+        }
         if restart {
             self.restart(ctx);
         }
@@ -696,27 +755,20 @@ fn conversation(
         ui.painter()
             .rect_stroke(rect, 8, stroke, egui::StrokeKind::Inside);
     }
-    let mut inner = rect.shrink2(vec2(10.0, 4.0));
+    let mut inner = rect.shrink2(vec2(10.0, 0.0));
     if let Some(color) = dot {
-        ui.painter().circle_filled(
-            egui::pos2(inner.left() + 3.0, inner.top() + 9.0),
-            3.5,
-            color,
-        );
+        let middle = inner.left_center() + vec2(3.0, 0.0);
+        ui.painter().circle_filled(middle, 3.5, color);
         inner.min.x += 14.0;
     }
-    let mut text = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-    text.spacing_mut().item_spacing.y = 1.0;
-    text.add(
-        Label::new(RichText::new(title).color(TEXT))
-            .truncate()
-            .selectable(false),
-    );
-    text.add(
-        Label::new(RichText::new(about).color(MUTED).size(11.5))
-            .truncate()
-            .selectable(false),
-    );
+    let right = Layout::right_to_left(Align::Center);
+    let mut line = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(right));
+    let about = RichText::new(about).color(MUTED).size(11.5);
+    line.add(Label::new(about).selectable(false));
+    line.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        let title = RichText::new(title).color(TEXT);
+        ui.add(Label::new(title).truncate().selectable(false));
+    });
     row.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
@@ -1104,6 +1156,13 @@ fn form(questions: &[Question]) -> Option<QuestionnaireState> {
             .input(QuestionnaireInput::new("Something else").placeholder("Something else"))
     });
     QuestionnaireState::new(items.collect()).ok()
+}
+
+fn shorten(text: &str, longest: usize) -> String {
+    match text.char_indices().nth(longest) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
 }
 
 fn folder_name(folder: &Path) -> String {

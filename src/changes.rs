@@ -47,6 +47,19 @@ impl Changed {
 }
 
 /// Runs git without letting the repository's own settings start other programs.
+/// The branch checked out in `folder`, read from git's own file because starting git is slow.
+pub fn branch(folder: &Path) -> Option<String> {
+    let git = folder.ancestors().map(|f| f.join(".git"));
+    let mut git = git.into_iter().find(|g| g.exists())?;
+    if git.is_file() {
+        // A worktree or submodule keeps a pointer to the real place.
+        let text = std::fs::read_to_string(&git).ok()?;
+        git = git.parent()?.join(text.strip_prefix("gitdir:")?.trim());
+    }
+    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    Some(head.trim().strip_prefix("ref: refs/heads/")?.to_owned())
+}
+
 fn git(folder: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut child = Command::new("git")
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
@@ -204,7 +217,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("claude-native-git-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         assert!(load(&dir).unwrap_err().contains("not a git repository"));
-        git(&dir, &["init", "-q"]).unwrap();
+        git(&dir, &["init", "-q", "-b", "feature/x"]).unwrap();
+        let below = dir.join("src");
+        fs::create_dir(&below).unwrap();
+        assert_eq!(branch(&below).as_deref(), Some("feature/x"));
         fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
         git(&dir, &["add", "."]).unwrap();
         // Before the first commit everything counts as added.
