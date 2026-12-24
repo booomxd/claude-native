@@ -31,11 +31,14 @@ pub struct Session {
     /// Row heights at `rows_width`: measured once shown, estimated before that.
     pub rows: Vec<f32>,
     pub rows_width: f32,
+    /// How much of the page the message box covers.
+    pub covered: f32,
     /// How far down to scroll, until the newest message is reached.
     pub jump: Option<f32>,
     branch: Option<(Instant, Option<String>)>,
     /// The model the user picked, if any, for when the CLI starts again.
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub touched: Instant,
     pub loading: Option<Receiver<Chat>>,
     /// The saved conversation this was opened from.
@@ -67,9 +70,11 @@ impl Session {
             form: None,
             rows: Vec::new(),
             rows_width: 0.0,
+            covered: 0.0,
             jump: None,
             branch: None,
             model: None,
+            effort: None,
             touched: Instant::now(),
             loading: None,
             opened: None,
@@ -135,6 +140,9 @@ impl Session {
         let mut args: Vec<&str> = Vec::new();
         if let Some(model) = &self.model {
             args.extend(["--model", model]);
+        }
+        if let Some(effort) = &self.effort {
+            args.extend(["--effort", effort]);
         }
         if let Some(id) = &self.chat.session {
             args.extend(["--resume", id]);
@@ -204,7 +212,12 @@ impl Session {
             match event {
                 Event::Message(m) => {
                     ended |= m["type"] == "result";
-                    shared.learn(&m["response"]["response"]);
+                    shared.learn(&m);
+                    let answer = &m["response"]["response"];
+                    // The effort can change with the model, and only once that has changed.
+                    if answer["models"].is_array() || answer["model"].is_string() {
+                        self.tell(Cli::ask_settings);
+                    }
                     if let Some(reply) = self.chat.apply(&m) {
                         self.tell(|c| c.send(&reply));
                     }
@@ -228,8 +241,21 @@ impl Session {
 pub struct Model {
     pub value: String,
     pub name: String,
-    /// An older one, listed after the rest.
+    /// The full name of the model `value` stands for.
+    pub resolved: String,
+    /// An older one, listed apart from the rest.
     pub older: bool,
+    /// How hard it can be told to think.
+    pub efforts: Vec<String>,
+}
+
+/// One of the plan's limits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limit {
+    /// The share used, from 0 to 1.
+    pub used: f64,
+    /// When it starts over, in seconds since 1970.
+    pub resets: u64,
 }
 
 /// A slash command or skill the CLI offers.
@@ -240,13 +266,30 @@ pub struct Command {
 
 impl Shared {
     /// Keeps the models and commands from the CLI's answer to `initialize`.
-    fn learn(&mut self, response: &Value) {
+    pub fn learn(&mut self, m: &Value) {
+        let windows = &m["rate_limit_info"]["unifiedWindows"];
+        if windows.is_object() {
+            let limit = |name: &str| {
+                Some(Limit {
+                    used: windows[name]["utilization"].as_f64()?,
+                    resets: windows[name]["resetsAt"].as_u64()?,
+                })
+            };
+            self.five_hour = limit("five_hour");
+            self.week = limit("seven_day");
+        }
+        let response = &m["response"]["response"];
         let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
         if let Some(models) = response["models"].as_array() {
             let model = |m: &Value| Model {
                 value: text(&m["value"]),
                 name: text(&m["displayName"]),
+                resolved: text(&m["resolvedModel"]),
                 older: m["overflow"] == true,
+                efforts: m["supportedEffortLevels"]
+                    .as_array()
+                    .map(|levels| levels.iter().map(text).collect())
+                    .unwrap_or_default(),
             };
             self.models = models.iter().map(model).collect();
         }

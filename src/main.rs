@@ -3,6 +3,7 @@
 mod changes;
 mod chat;
 mod cli;
+mod glass;
 mod history;
 mod image;
 mod recent;
@@ -14,7 +15,7 @@ mod view;
 use changes::Changed;
 use eframe::egui;
 use history::Past;
-use session::{Command, Model, Session};
+use session::{Command, Limit, Model, Session};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
@@ -40,6 +41,9 @@ struct Shared {
     /// Set while the folder dialog is open.
     picking: Option<Receiver<Option<PathBuf>>>,
     models: Vec<Model>,
+    /// The plan's limits, which all conversations share.
+    five_hour: Option<Limit>,
+    week: Option<Limit>,
     commands: Vec<Command>,
 }
 
@@ -115,6 +119,8 @@ impl App {
                 recent: Vec::new(),
                 picking: None,
                 models: Vec::new(),
+                five_hour: None,
+                week: None,
                 commands: Vec::new(),
             },
             sessions: vec![Session::new(0, None)],
@@ -248,6 +254,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             style::install(&cc.egui_ctx);
+            glass::install(&cc.egui_ctx, cc.gl.as_ref());
             let mut app = App::new(cc.egui_ctx.clone());
             app.shared.recent = recent::load();
             app.list_past();
@@ -264,6 +271,7 @@ fn main() -> eframe::Result {
 mod tests {
     use super::*;
     use chat::Item;
+    use serde_json::json;
 
     /// Draws one frame and returns the texts it painted.
     fn frame(ctx: &egui::Context, app: &mut App, time: f64, scroll: f32) -> Vec<String> {
@@ -582,8 +590,14 @@ mod tests {
         app.shared.models = vec![Model {
             value: "opus".to_owned(),
             name: "Opus 9".to_owned(),
+            resolved: "claude-opus-9".to_owned(),
             older: false,
+            efforts: vec!["low".to_owned(), "xhigh".to_owned()],
         }];
+        let day = json!({"utilization": 0.25, "resetsAt": 0});
+        let windows = json!({"five_hour": day, "seven_day": day});
+        app.shared
+            .learn(&json!({"rate_limit_info": {"unifiedWindows": windows}}));
         let mut time = 0.0;
         painted(&mut app, &mut time, vec![]);
         for (menu, choice) in [("Ask first", "Accept edits"), ("Model", "Opus 9")] {
@@ -591,6 +605,14 @@ mod tests {
             assert!(texts.iter().any(|t| t.contains(choice)), "{texts:?}");
             click(&mut app, &mut time, menu);
         }
+        let texts = click(&mut app, &mut time, "Usage 25%");
+        assert!(texts.iter().any(|t| t == "Weekly limit"), "{texts:?}");
+        click(&mut app, &mut time, "Usage 25%");
+        app.session().chat.model = "claude-opus-9[1m]".to_owned();
+        click(&mut app, &mut time, "Opus 9");
+        click(&mut app, &mut time, "Effort");
+        click(&mut app, &mut time, "Extra");
+        assert_eq!(app.session().effort.as_deref(), Some("xhigh"));
     }
 
     #[test]

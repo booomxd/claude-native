@@ -145,6 +145,17 @@ impl Cli {
         self.control(json!({"subtype": "set_model", "model": model}))
     }
 
+    /// The CLI accepts any level, so ask what it made of this one.
+    pub fn set_effort(&mut self, level: &str) -> io::Result<()> {
+        let settings = json!({"effortLevel": level});
+        self.control(json!({"subtype": "apply_flag_settings", "settings": settings}))?;
+        self.ask_settings()
+    }
+
+    pub fn ask_settings(&mut self) -> io::Result<()> {
+        self.control(json!({"subtype": "get_settings"}))
+    }
+
     pub fn interrupt(&mut self) -> io::Result<()> {
         self.control(json!({"subtype": "interrupt"}))
     }
@@ -503,6 +514,10 @@ mod live {
         pump(&mut cli, &mut chat, "the new mode and model", |c| {
             c.mode() == "plan" && c.model.contains("sonnet")
         });
+        for level in ["low", "high"] {
+            cli.set_effort(level).unwrap();
+            pump(&mut cli, &mut chat, "the new effort", |c| c.effort == level);
+        }
         cli.set_model("haiku").unwrap();
         cli.set_mode("default").unwrap();
         let red = eframe::egui::ColorImage::filled([64, 64], eframe::egui::Color32::RED);

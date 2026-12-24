@@ -16,11 +16,12 @@ Early, but it covers everyday use:
 - formatted replies that appear as they are written, with a copy button on code blocks
 - tool calls you can open to see the input and output
 - **Allow** and **Deny** for anything that needs permission, showing the command, edit or plan
-- menus for the model and the permission mode, using the models your Claude Code offers
+- menus for the model, its effort and the permission mode, using what your Claude Code offers
 - **Changes**, a view of what differs from the last git commit
 - `/` for commands and skills, and Ctrl+V for pictures
 - Claude's multiple-choice questions
-- context and plan usage under the message box
+- a menu with context and plan usage, and when the limits reset
+- a frosted glass look, drawn by the app itself, with next to no animation
 - restart after a crash or an expired login, keeping the conversation
 - Claude Code and its MCP servers end when the window closes or crashes
 
@@ -30,12 +31,12 @@ Saved conversations are the ones Claude Code keeps in `~/.claude/projects`, incl
 
 ## Memory
 
-Private memory on one Windows 11 PC with an NVIDIA GPU, from single readings:
+Private memory on one Windows 11 PC with an NVIDIA GPU, from a few readings. The glass is about 20 MB of it, and the window can use more for its first seconds:
 
 | | Memory |
 |---|---|
-| Window, short chat | 44 to 86 MB |
-| Window, 1,500 formatted messages | 43 to 88 MB |
+| Window, short chat | about 65 MB |
+| Window, 1,500 formatted messages | about 70 MB |
 | Claude Code itself, for each conversation in use | about 220 MB, plus any MCP servers |
 
 ## Run it
@@ -69,6 +70,7 @@ The second command also runs tests against the real CLI. They need a login, use 
 | `src/history.rs` | Lists and reads saved conversations |
 | `src/changes.rs` | Asks git what has changed |
 | `src/image.rs` | Prepares pasted pictures |
+| `src/glass.rs` | Draws the frosted glass |
 | `src/tool.rs` | Describes a tool call in words and lines |
 | `src/recent.rs` | Remembers recent folders |
 | `src/view.rs`, `src/style.rs` | Draw the window |
@@ -79,3 +81,5 @@ The JSON messages for permissions are not a documented public interface, so a Cl
 ## License
 
 [MIT](LICENSE)
+
+The interface font is [Inter](https://rsms.me/inter/), under the SIL Open Font License 1.1.

@@ -74,13 +74,6 @@ impl Permission {
     }
 }
 
-/// Share of the plan's limits used, from 0 to 1.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Limits {
-    pub five_hour: Option<f64>,
-    pub week: Option<f64>,
-}
-
 #[derive(Default)]
 pub struct Chat {
     pub items: Vec<Item>,
@@ -91,11 +84,12 @@ pub struct Chat {
     /// Set once the first turn starts, so the conversation can be resumed.
     pub session: Option<String>,
     pub model: String,
+    /// How hard the model thinks, as the CLI last reported it.
+    pub effort: String,
     /// The permission mode the CLI last confirmed. Empty means "default".
     mode: String,
     /// Commands and agents that keep running after the turn that started them.
     pub background: usize,
-    pub limits: Limits,
     context_used: u64,
     context_size: u64,
     /// Whether the last item is a reply that is still growing.
@@ -175,6 +169,12 @@ impl Chat {
                 if let Some(model) = response["response"]["model"].as_str() {
                     self.model = model.to_owned();
                 }
+                let applied = &response["response"]["applied"];
+                if applied.is_object() {
+                    self.model = string(&applied["model"]);
+                    // Some models have no such setting.
+                    self.effort = string(&applied["effort"]);
+                }
             }
             "system" => {
                 if let Some(mode) = m["permissionMode"].as_str() {
@@ -205,14 +205,6 @@ impl Chat {
             }
             "assistant" => self.assistant(m),
             "user" => self.outputs(m),
-            "rate_limit_event" => {
-                let used =
-                    |w: &str| m["rate_limit_info"]["unifiedWindows"][w]["utilization"].as_f64();
-                self.limits = Limits {
-                    five_hour: used("five_hour"),
-                    week: used("seven_day"),
-                };
-            }
             "result" => {
                 self.busy = None;
                 self.pending.clear();
@@ -550,6 +542,8 @@ mod tests {
             &json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [{}, {}]}),
         );
         assert_eq!(c.background, 2);
+        c.apply(&json!({"type": "control_response", "response": {"subtype": "success", "response": {"applied": {"model": "n", "effort": "high"}}}}));
+        assert_eq!((&*c.model, &*c.effort), ("n", "high"));
         c.apply(&json!({"type": "system", "subtype": "init", "model": "m", "session_id": "s"}));
         assert!(c.busy.is_some(), "a turn can start on its own");
     }
