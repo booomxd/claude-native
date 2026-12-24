@@ -37,6 +37,13 @@ pub fn install(ctx: &egui::Context) {
     if let Some(mono) = fonts.font_data.get_mut(SYSTEM_MONOSPACE) {
         Arc::make_mut(mono).tweak.coords = VariationCoords::new([(b"wght", 330.0)]);
     }
+    // The library picks Inter's cut for headlines, which is narrow and tight in small text.
+    for weight in Weight::ALL {
+        if let Some(inter) = fonts.font_data.get_mut(weight.name()) {
+            let coords = [(b"wght", weight.value()), (b"opsz", 14.0)];
+            Arc::make_mut(inter).tweak.coords = VariationCoords::new(coords);
+        }
+    }
     let rendering = fastframe_text::detect();
     rendering.apply_to(&mut fonts);
     ctx.set_fonts(fonts);
