@@ -48,6 +48,7 @@ Private memory on one Windows 11 PC with an NVIDIA GPU, from a few readings. The
 |---|---|
 | Window, short chat | about 65 MB |
 | Window, 1,500 formatted messages | about 70 MB |
+| Window at 1920 × 1040, new chat | about 100 MB |
 | Claude Code itself, for each conversation in use | about 220 MB, plus any MCP servers |
 
 ## Build it

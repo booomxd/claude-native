@@ -12,7 +12,7 @@ What it does:
 - Allow and Deny for every edit, command and plan that needs permission
 - menus for the model, effort and permission mode, and your plan's usage
 - a view of your git changes, `/` commands and pasted pictures
-- about 65 to 70 MB for the window on the PC it was measured on, plus about 220 MB for each Claude Code it runs
+- about 65 MB for a normal window and 100 MB for one that fills a 1080p screen, on the PC it was measured on, plus about 220 MB for each Claude Code it runs
 
 Good to know:
 
