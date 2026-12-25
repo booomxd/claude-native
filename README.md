@@ -1,10 +1,20 @@
-# claude-native
+<img src="assets/logo.svg" width="96" alt="">
+
+# Nimblet
 
 A small native Windows window for [Claude Code](https://code.claude.com/docs), written in Rust with [egui](https://github.com/emilk/egui) and [fastframe](https://github.com/crmne/fastframe). There is no webview: it runs the `claude` program you already have and draws the chat itself.
 
 ![A sample conversation with an edit waiting for approval](docs/screenshot.png)
 
+| New chat | Chats in order |
+|---|---|
+| ![A new chat with the model menu open](docs/new-chat.png) | ![The menu of a chat in the list](docs/organize.png) |
+
 **Unofficial.** This project is not made or endorsed by Anthropic. "Claude" is Anthropic's trademark.
+
+## Install
+
+Download the installer or the portable zip from the **[latest release](https://github.com/booomxd/nimblet/releases/latest)**, then follow the **[setup guide](docs/setup.md)**. You need 64-bit Windows 10 or 11, and Claude Code, signed in.
 
 ## Status
 
@@ -26,7 +36,7 @@ Early, but it covers everyday use:
 - restart after a crash or an expired login, keeping the conversation
 - Claude Code and its MCP servers end when the window closes or crashes
 
-Not there yet: "always allow", the mode that skips all permission prompts, searching saved conversations, dropping files in.
+Not there yet: "always allow", the mode that skips all permission prompts, searching inside conversations, dropping files in, updating itself.
 
 Saved conversations are the ones Claude Code keeps in `~/.claude/projects`, including those from the terminal and the desktop app. This app only reads them. Do not carry on with one in two windows at once.
 
@@ -40,13 +50,13 @@ Private memory on one Windows 11 PC with an NVIDIA GPU, from a few readings. The
 | Window, 1,500 formatted messages | about 70 MB |
 | Claude Code itself, for each conversation in use | about 220 MB, plus any MCP servers |
 
-## Run it
+## Build it
 
 You need Windows, [Rust](https://rustup.rs) 1.98 or later with the MSVC build tools, and Claude Code, signed in (`claude auth login`).
 
 ```powershell
-git clone https://github.com/booomxd/claude-native
-cd claude-native
+git clone https://github.com/booomxd/nimblet
+cd nimblet
 cargo run --release -- "C:\path\to\your\project"
 ```
 
@@ -77,6 +87,7 @@ The second command also runs tests against the real CLI. They need a login, use 
 | `src/recent.rs` | Remembers recent folders |
 | `src/view.rs`, `src/style.rs` | Draw the window |
 | `src/main.rs` | Connects them |
+| `installer/`, `.github/workflows/release.yml` | Build, test and publish a release when a version tag is pushed |
 
 The JSON messages for permissions are not a documented public interface, so a Claude Code update can break this app.
 
@@ -84,4 +95,4 @@ The JSON messages for permissions are not a documented public interface, so a Cl
 
 [MIT](LICENSE)
 
-The interface font is [Inter](https://rsms.me/inter/), under the SIL Open Font License 1.1.
+The interface font is [Inter](https://rsms.me/inter/), under the SIL Open Font License 1.1. Releases come with the licences of everything built into them, in `THIRD-PARTY.txt`.

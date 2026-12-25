@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Nimblet">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a2a2d"/>
+      <stop offset="1" stop-color="#131315"/>
+    </linearGradient>
+    <radialGradient id="blue" cx="0" cy="1" r=".75">
+      <stop offset="0" stop-color="#3b5bdb" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#3b5bdb" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="warm" cx="1" cy="1" r=".75">
+      <stop offset="0" stop-color="#d2683f" stop-opacity=".5"/>
+      <stop offset="1" stop-color="#d2683f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".38"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".07"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#tile)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#blue)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#warm)"/>
+  <rect x="19" y="19" width="474" height="474" rx="109" fill="none" stroke="url(#rim)" stroke-width="6"/>
+  <g stroke-width="14" stroke-linejoin="round">
+    <path d="M140 136H198L294 296V376H282L200 239V376H140Z" fill="#f5f4f1" stroke="#f5f4f1"/>
+    <path d="M324 136H372V376H324Z" fill="#e0754a" stroke="#e0754a"/>
+  </g>
+</svg>

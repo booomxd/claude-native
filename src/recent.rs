@@ -1,12 +1,25 @@
-//! Recently opened folders, one per line in `%APPDATA%\claude-native\recent.txt`.
+//! Recently opened folders, one per line in `%APPDATA%\nimblet\recent.txt`.
 
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 const KEEP: usize = 8;
 
+/// The app's own folder.
+pub fn home() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("nimblet"))
+}
+
+/// Keeps what was saved before the app was renamed.
+pub fn move_in() {
+    if let Some(home) = home().filter(|h| !h.exists()) {
+        // There is usually nothing to move.
+        let _ = fs::rename(home.with_file_name("claude-native"), home);
+    }
+}
+
 fn file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"claude-native\recent.txt"))
+    Some(home()?.join("recent.txt"))
 }
 
 /// Newest first, without folders that are gone.

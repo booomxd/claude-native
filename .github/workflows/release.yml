@@ -1,0 +1,71 @@
+# A tag such as v1.2.3 publishes a release. Started by hand, it only builds and tests the files.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup default stable
+      - name: Read the version
+        run: |
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw "Cargo.toml says $version" }
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Collect the licences
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          $env:PYTHONUTF8 = 1
+          python installer/third_party.py > dist/THIRD-PARTY.txt
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Build the installer and the zip
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --yes --no-progress }
+          & $iscc /Qp "/DVersion=$env:VERSION" installer\nimblet.iss
+          if ($LASTEXITCODE) { exit 1 }
+          Compress-Archive target\release\nimblet.exe, LICENSE, dist\THIRD-PARTY.txt "dist\nimblet-$env:VERSION-portable.zip"
+      - name: Install, check and uninstall
+        run: |
+          $setup = "dist\nimblet-$env:VERSION-setup.exe"
+          $app = "$env:RUNNER_TEMP\app"
+          $silent = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          foreach ($time in 'first', 'again') {
+            $p = Start-Process $setup -ArgumentList ($silent + "/DIR=$app") -Wait -PassThru
+            if ($p.ExitCode) { throw "$time install: $($p.ExitCode)" }
+          }
+          $same = (Get-FileHash "$app\nimblet.exe").Hash -eq (Get-FileHash target\release\nimblet.exe).Hash
+          if (-not $same) { throw 'another program was installed' }
+          if ((Get-Item "$app\nimblet.exe").VersionInfo.ProductVersion -notlike "$env:VERSION*") { throw 'wrong version' }
+          $links = 'Programs', 'CommonPrograms' | ForEach-Object { Join-Path ([Environment]::GetFolderPath($_)) 'Nimblet.lnk' }
+          if (-not ($links | Where-Object { Test-Path $_ })) { throw 'no Start menu entry' }
+          Start-Process "$app\unins000.exe" -ArgumentList $silent -Wait
+          Start-Sleep 3
+          if (Test-Path "$app\nimblet.exe") { throw 'still there after uninstalling' }
+          if ($links | Where-Object { Test-Path $_ }) { throw 'the Start menu entry is still there' }
+      - name: Write the checksums
+        run: |
+          Remove-Item dist\THIRD-PARTY.txt
+          Get-ChildItem dist | Get-FileHash | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } > SHA256SUMS.txt
+          Move-Item SHA256SUMS.txt dist
+          Get-Content dist\SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nimblet
+          path: dist
+      - name: Publish
+        if: github.ref_type == 'tag'
+        run: |
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist).FullName --verify-tag --title "Nimblet $env:VERSION" --notes-file docs/release-notes.md

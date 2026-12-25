@@ -139,7 +139,7 @@ impl Session {
         let Some(folder) = &self.folder else { return };
         let Some(exe) = cli::find_claude() else {
             self.chat
-                .stopped("Claude Code is not installed, or not on PATH.");
+                .stopped("Claude Code was not found. Install it, then restart.\nHow to: https://github.com/booomxd/nimblet/blob/main/docs/setup.md");
             return;
         };
         let mut args: Vec<&str> = Vec::new();

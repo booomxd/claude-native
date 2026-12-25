@@ -254,20 +254,24 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    let icon = include_bytes!("../assets/icon.png");
+    let icon = eframe::icon_data::from_png_bytes(icon).expect("the icon is a PNG");
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 720.0])
-            .with_min_inner_size([480.0, 360.0]),
+            .with_min_inner_size([480.0, 360.0])
+            .with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
-        "Claude Native",
+        "Nimblet",
         options,
         Box::new(|cc| {
             style::install(&cc.egui_ctx);
             glass::install(&cc.egui_ctx, cc.gl.as_ref());
             let mut app = App::new(cc.egui_ctx.clone());
+            recent::move_in();
             app.shelf = organize::Shelf::load();
             app.shared.recent = recent::load();
             app.list_past();
@@ -814,7 +818,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_resting_conversation_stops_and_wakes_with_its_memory() {
-        let dir = std::env::temp_dir().join(format!("claude-native-rest-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("nimblet-rest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = App::new(egui::Context::default());
         let ctx = app.shared.ctx.clone();

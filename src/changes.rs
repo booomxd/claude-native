@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn a_real_repository_shows_edits_and_new_files() {
-        let dir = std::env::temp_dir().join(format!("claude-native-git-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("nimblet-git-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         assert!(load(&dir).unwrap_err().contains("not a git repository"));
         git(&dir, &["init", "-q", "-b", "feature/x"]).unwrap();

@@ -177,8 +177,11 @@ impl Drop for Cli {
 
 /// Finds a real `claude.exe`. The npm `claude.cmd` wrapper is skipped because it adds a `cmd.exe`.
 pub fn find_claude() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    // Its installer puts it here, which is not on PATH until the next sign-in.
+    let home = std::env::home_dir().map(|h| h.join(r".local\bin"));
     std::env::split_paths(&path)
+        .chain(home)
         .flat_map(|dir| {
             [
                 dir.join("claude.exe"),
@@ -287,7 +290,7 @@ mod live {
     ];
 
     fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("claude-native-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("nimblet-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

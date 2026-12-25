@@ -1,7 +1,8 @@
 //! How the user has organized their conversations: names, pins, groups and the archive.
 //!
-//! Kept in `%APPDATA%\claude-native\chats.json`. Claude Code's own files are never changed.
+//! Kept in `%APPDATA%\nimblet\chats.json`. Claude Code's own files are never changed.
 
+use crate::recent;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -50,8 +51,7 @@ pub const ARCHIVE: &str = "archive";
 
 impl Shelf {
     pub fn load() -> Self {
-        let folder = std::env::var_os("APPDATA").map(PathBuf::from);
-        Self::at(folder.map(|f| f.join(r"claude-native\chats.json")))
+        Self::at(recent::home().map(|f| f.join("chats.json")))
     }
 
     fn at(file: Option<PathBuf>) -> Self {
@@ -177,8 +177,7 @@ mod tests {
 
     #[test]
     fn changes_are_kept_and_shared_between_windows() {
-        let folder =
-            std::env::temp_dir().join(format!("claude-native-shelf-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("nimblet-shelf-{}", std::process::id()));
         let file = folder.join("chats.json");
         let open = || Shelf::at(Some(file.clone()));
         let (mut one, mut two) = (open(), open());

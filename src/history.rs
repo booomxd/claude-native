@@ -195,7 +195,7 @@ impl Past {
 #[cfg(test)]
 pub fn forget(folder: &Path) {
     let name = encoded(folder.to_str().unwrap());
-    assert!(name.contains("claude-native-"), "only for test folders");
+    assert!(name.contains("nimblet-"), "only for test folders");
     let _ = fs::remove_dir_all(home().unwrap().join("projects").join(name));
 }
 
@@ -205,8 +205,7 @@ mod tests {
 
     #[test]
     fn long_files_are_read_from_their_ends() {
-        let root =
-            std::env::temp_dir().join(format!("claude-native-history-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("nimblet-history-{}", std::process::id()));
         let folder = root.join("work");
         let cwd = folder.to_str().unwrap();
         let project = root.join("projects").join(encoded(cwd));

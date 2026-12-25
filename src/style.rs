@@ -63,9 +63,9 @@ pub fn install(ctx: &egui::Context) {
         popover: FIELD,
         ..BaseColors::neutral(true)
     };
-    let colors = Colors::from_base("Claude Native", true, &base);
+    let colors = Colors::from_base("Nimblet", true, &base);
     ctx.set_theme(egui::Theme::Dark);
-    fastframe_ui::set_theme(ctx, Theme::uniform("Claude Native", colors));
+    fastframe_ui::set_theme(ctx, Theme::uniform("Nimblet", colors));
     // Menus open at once. Only the mark for a working Claude moves.
     let look = fastframe_ui::Look::clone(&fastframe_ui::look(ctx));
     let still = Motion {
